@@ -96,9 +96,9 @@ func (r *AsyncReader) loop() {
 	// Metrics paths
 	var (
 		mRcvd       = r.mgr.Metrics().GetCounter("input_received")
-		mConn       = r.mgr.Metrics().GetCounter("input_connection_up")
-		mFailedConn = r.mgr.Metrics().GetCounter("input_connection_failed")
-		mLostConn   = r.mgr.Metrics().GetCounter("input_connection_lost")
+		mConn       = r.mgr.Metrics().GetCounterVec("input_connection_up", "component").With(r.typeStr)
+		mFailedConn = r.mgr.Metrics().GetCounterVec("input_connection_failed", "component").With(r.typeStr)
+		mLostConn   = r.mgr.Metrics().GetCounterVec("input_connection_lost", "component").With(r.typeStr)
 		mLatency    = r.mgr.Metrics().GetTimer("input_latency_ns")
 
 		traceName = "input_" + r.typeStr
