@@ -1,4 +1,4 @@
-// Copyright 2025 Redpanda Data, Inc.
+// Copyright 2026 Redpanda Data, Inc.
 
 package service
 
@@ -56,7 +56,9 @@ type BatchProcessor interface {
 	//
 	// The Message types returned MUST be derived from the provided messages,
 	// and CANNOT be custom instantiations of Message. In order to copy the
-	// provided messages use the Copy method.
+	// provided messages use the Copy method. A derived message is how a later
+	// failure is attributed to its source when messages are removed or
+	// reordered.
 	ProcessBatch(context.Context, MessageBatch) ([]MessageBatch, error)
 
 	Closer

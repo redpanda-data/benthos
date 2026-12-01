@@ -1,4 +1,4 @@
-// Copyright 2025 Redpanda Data, Inc.
+// Copyright 2026 Redpanda Data, Inc.
 
 package tracing
 
@@ -24,6 +24,15 @@ func OtelSpan(ctx context.Context, s trace.Span) *Span {
 		return nil
 	}
 	return &Span{ctx: ctx, w: s}
+}
+
+// Context returns the context that carries the span, or an empty context for
+// a nil span.
+func (s *Span) Context() context.Context {
+	if s == nil {
+		return context.Background()
+	}
+	return s.ctx
 }
 
 func (s *Span) unwrap() trace.Span {
