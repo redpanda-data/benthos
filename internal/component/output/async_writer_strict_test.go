@@ -104,8 +104,7 @@ func TestAsyncWriterStrictRejectsMixedBatch(t *testing.T) {
 }
 
 // In strict mode, when the write of the surviving (non-failed) messages itself
-// fails, that failure is merged with the rejections so the whole batch is
-// nacked.
+// fails, the whole batch is nacked with that failure.
 func TestAsyncWriterStrictMixedBatchWriteFails(t *testing.T) {
 	w := &recordingWriter{writeErr: errors.New("sink unavailable")}
 	_, tChan := startWriter(t, true, w)
@@ -115,10 +114,9 @@ func TestAsyncWriterStrictMixedBatchWriteFails(t *testing.T) {
 
 	ackErr := sendForAck(t, tChan, b)
 
-	require.Error(t, ackErr)
+	require.EqualError(t, ackErr, "sink unavailable")
 	var bErr *batch.Error
-	require.ErrorAs(t, ackErr, &bErr)
-	assert.Equal(t, 3, bErr.IndexedErrors(), "all three messages nacked: one rejected, two failed to write")
+	assert.NotErrorAs(t, ackErr, &bErr, "the batch is nacked as a whole")
 	assert.Equal(t, [][]string{{"a", "c"}}, w.writes(), "only the non-rejected messages were attempted")
 }
 
