@@ -1,4 +1,4 @@
-// Copyright 2025 Redpanda Data, Inc.
+// Copyright 2026 Redpanda Data, Inc.
 
 package output
 
@@ -223,64 +223,21 @@ func (w *AsyncWriter) loop() {
 			// In strict mode, messages that have already failed a processing step
 			// are rejected (nacked) rather than written, on a per-message basis.
 			if w.strict {
-				var rejectErr *batch.Error
-				var sampleErr error
-				for i, m := range payload {
-					mErr := m.ErrorGet()
-					if mErr == nil {
-						continue
-					}
-					if sampleErr == nil {
-						sampleErr = mErr
-					}
-					mErr = fmt.Errorf("rejected due to failed processing: %w", mErr)
-					if rejectErr == nil {
-						rejectErr = batch.NewError(payload, mErr)
-					}
-					rejectErr.Failed(i, mErr)
-				}
+				if rejection := batch.RejectFailedMessages(payload); rejection != nil {
+					mRejected.Incr(int64(rejection.Rejected))
+					w.log.Warn("%s", rejection.LogMessage(fmt.Sprintf("for output '%v'", w.typeStr)))
 
-				if rejectErr != nil {
-					mRejected.Incr(int64(rejectErr.IndexedErrors()))
-					w.log.Warn("Rejecting %v of %v message(s) for output '%v' because they failed a processing step and strict error handling is enabled (example error: %v). To recover from expected errors and allow these messages through, wrap the failing step within a try_catch (or retry) processor; otherwise they will be nacked and retried by the input.\n", rejectErr.IndexedErrors(), len(payload), w.typeStr, sampleErr)
-
-					if rejectErr.IndexedErrors() == len(payload) {
+					if len(rejection.Forward) == 0 {
 						// Every message failed: nack the whole batch without writing.
-						_ = ts.Ack(closeLeisureCtx, rejectErr)
+						_ = rejection.Ack(closeLeisureCtx, ts.Ack, nil)
 						continue
 					}
 
 					// Mixed batch: write only the messages that did not fail, and
 					// merge any write failure back into the rejection error.
-					sortGroup, sortedBatch := message.NewSortGroup(payload)
-					forwardBatch := make(message.Batch, 0, len(payload)-rejectErr.IndexedErrors())
-					rejectErr.WalkPartsNaively(func(i int, _ *message.Part, err error) bool {
-						if err == nil {
-							forwardBatch = append(forwardBatch, sortedBatch[i])
-						}
-						return true
-					})
-					payload = forwardBatch
+					payload = rejection.Forward
 					ackFn = func(ctx context.Context, werr error) error {
-						if werr == nil {
-							return ts.Ack(ctx, rejectErr)
-						}
-						var tmpBatchErr *batch.Error
-						if errors.As(werr, &tmpBatchErr) {
-							tmpBatchErr.WalkPartsBySource(sortGroup, sortedBatch, func(i int, _ *message.Part, err error) bool {
-								if err != nil {
-									rejectErr.Failed(i, err)
-								}
-								return true
-							})
-							return ts.Ack(ctx, rejectErr)
-						}
-						for _, p := range forwardBatch {
-							if i := sortGroup.GetIndex(p); i >= 0 {
-								rejectErr.Failed(i, werr)
-							}
-						}
-						return ts.Ack(ctx, rejectErr)
+						return rejection.Ack(ctx, ts.Ack, werr)
 					}
 				}
 			}

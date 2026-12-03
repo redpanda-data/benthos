@@ -1,4 +1,4 @@
-// Copyright 2025 Redpanda Data, Inc.
+// Copyright 2026 Redpanda Data, Inc.
 
 package pure
 
@@ -160,7 +160,18 @@ func (w *whileProc) ProcessBatch(ctx *processor.BatchProcContext, msg message.Ba
 		if len(msgs) == 0 {
 			return
 		}
-		condResult = w.checkMsg(msgs[0])
+		checkBatch := msgs[0]
+		if processor.IsStrict(ctx.Context()) {
+			// Under strict error handling a failed message skips the child
+			// processors and can no longer change, so the check is made
+			// against the messages that have not failed. The loop ends when
+			// there are none left.
+			if checkBatch = firstBatchOfHealthy(msgs); checkBatch == nil {
+				condResult = false
+				break
+			}
+		}
+		condResult = w.checkMsg(checkBatch)
 		loops++
 	}
 
@@ -173,6 +184,33 @@ func (w *whileProc) ProcessBatch(ctx *processor.BatchProcContext, msg message.Ba
 		totalParts += msg.Len()
 	}
 	return
+}
+
+// firstBatchOfHealthy returns the messages that have not failed of the first
+// batch that has any, or nil if every message has failed.
+func firstBatchOfHealthy(msgs []message.Batch) message.Batch {
+	for _, m := range msgs {
+		failed := 0
+		for _, p := range m {
+			if p != nil && p.ErrorGet() != nil {
+				failed++
+			}
+		}
+		if failed == 0 && len(m) > 0 {
+			return m
+		}
+		if failed == len(m) {
+			continue
+		}
+		healthy := make(message.Batch, 0, len(m)-failed)
+		for _, p := range m {
+			if p == nil || p.ErrorGet() == nil {
+				healthy = append(healthy, p)
+			}
+		}
+		return healthy
+	}
+	return nil
 }
 
 func (w *whileProc) Close(ctx context.Context) error {

@@ -104,10 +104,8 @@ func pushAndCollect(t *testing.T, conf string, contents ...string) (writes []str
 }
 
 // A message that fails after an earlier processor has removed or regrouped
-// messages is the one that is reported as failed. When processors return
-// several batches, a failure is reported for every message of the batch that
-// held it, so the message that shared a batch with the failed one is reported
-// too. Messages of the other batches are not.
+// messages is the one that is reported as failed, and the messages that were
+// written are not, including one that shared a batch with it.
 func TestRejectedMessageIsAttributedToItsSource(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -138,7 +136,7 @@ func TestRejectedMessageIsAttributedToItsSource(t *testing.T) {
 `,
 			contents: []string{"a", "b", "c", "bad"},
 			writes:   []string{"a", "b", "c"},
-			failed:   []int{2, 3},
+			failed:   []int{3},
 		},
 		{
 			name: "after a group_by_value",
@@ -150,7 +148,7 @@ func TestRejectedMessageIsAttributedToItsSource(t *testing.T) {
 `,
 			contents: []string{"a", "bad", "b", "xyz"},
 			writes:   []string{"a", "b", "xyz"},
-			failed:   []int{1, 3},
+			failed:   []int{1},
 		},
 	}
 	for _, test := range tests {

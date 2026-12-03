@@ -1,4 +1,4 @@
-// Copyright 2025 Redpanda Data, Inc.
+// Copyright 2026 Redpanda Data, Inc.
 
 package pure
 
@@ -12,6 +12,7 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
+	"github.com/redpanda-data/benthos/v4/internal/component/processor"
 	"github.com/redpanda-data/benthos/v4/public/bloblang"
 	"github.com/redpanda-data/benthos/v4/public/service"
 )
@@ -203,6 +204,19 @@ func (proc *cachedProcessor) Process(ctx context.Context, msg *service.Message) 
 		}
 		shouldCache = shouldCache && !skip
 		collapsedBatch = append(collapsedBatch, b...)
+	}
+
+	if shouldCache && processor.IsStrict(ctx) {
+		// Under strict error handling a message that fails skips the
+		// remaining processors, so its result is incomplete. A cached copy
+		// would not carry the failure, and would be returned as a healthy
+		// message when the rejected message is delivered again.
+		for _, m := range collapsedBatch {
+			if m.GetError() != nil {
+				shouldCache = false
+				break
+			}
+		}
 	}
 
 	if !shouldCache {
