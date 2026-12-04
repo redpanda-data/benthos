@@ -219,11 +219,15 @@ func (m *memoryCache) Add(_ context.Context, key string, value []byte, ttl *time
 	}
 	shard := m.getShard(key)
 	shard.Lock()
-	if _, exists := shard.items[key]; exists {
+	// Compact before the existence check so that a workload made only of
+	// rejected adds (a dedupe of recurring keys) still clears expired items.
+	shard.compaction()
+	// An expired item that has not been compacted yet is treated as absent,
+	// consistent with Get.
+	if existing, exists := shard.items[key]; exists && !shard.isExpired(existing) {
 		shard.Unlock()
 		return service.ErrKeyAlreadyExists
 	}
-	shard.compaction()
 	shard.items[key] = item{value: value, expires: expires}
 	shard.Unlock()
 	return nil
