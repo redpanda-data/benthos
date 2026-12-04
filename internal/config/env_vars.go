@@ -1,4 +1,4 @@
-// Copyright 2025 Redpanda Data, Inc.
+// Copyright 2026 Redpanda Data, Inc.
 
 package config
 
@@ -15,6 +15,17 @@ import (
 var (
 	envRegex        = regexp.MustCompile(`\${[0-9A-Za-z_.]+(:((\${[^}]+})|[^}])*)?(?:\|[0-9A-Za-z]+)?}`)
 	escapedEnvRegex = regexp.MustCompile(`\${({[0-9A-Za-z_.]+(:((\${[^}]+})|[^}])*)?})}`)
+)
+
+// lineBreakReplacer replaces each character that YAML reads as a line break
+// with its escape in a double quoted YAML string. A substituted value with a
+// line break could otherwise end the line it is on and add config of its own.
+var lineBreakReplacer = strings.NewReplacer(
+	"\n", `\n`,
+	"\r", `\r`,
+	"\u0085", `\N`,
+	"\u2028", `\L`,
+	"\u2029", `\P`,
 )
 
 // ErrMissingEnvVars is returned when attempting environment variable
@@ -100,9 +111,10 @@ func (r *Reader) ReplaceEnvVariables(ctx context.Context, inBytes []byte) (repla
 				errs = append(errs, err)
 			}
 
-			// Escape newlines, otherwise there's no way that they would work
-			// within a config.
-			value = strings.ReplaceAll(value, "\n", "\\n")
+			// A carriage return at the end of a value comes from a file
+			// with CRLF line ends. In a field with no quotes its escape
+			// would stay as text, so it is removed.
+			value = lineBreakReplacer.Replace(strings.TrimRight(value, "\r"))
 		}
 		return []byte(value)
 	})

@@ -1,9 +1,10 @@
-// Copyright 2025 Redpanda Data, Inc.
+// Copyright 2026 Redpanda Data, Inc.
 
 package config
 
 import (
 	"context"
+	"encoding/base64"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -21,6 +22,18 @@ func TestEnvSwapping(t *testing.T) {
 			return "test\nbar", true
 		case "BENTHOS.TEST.B64":
 			return "Zm9vYmFy", true
+		case "BENTHOS.TEST.CR":
+			return "test\rbar\r", true
+		case "BENTHOS.TEST.CRLF":
+			return "test\r\nbar\r\n", true
+		case "BENTHOS.TEST.UNICODE":
+			return "a\u0085b\u2028c\u2029d", true
+		case "BENTHOS.TEST.B64CRLF":
+			// The base64 text itself has CRLF line ends.
+			return "Zm9v\r\nYmFy\r\n", true
+		case "BENTHOS.TEST.B64BREAKS":
+			// Decodes to "a\rb\nc\u2028d".
+			return "YQ1iCmPigKhk", true
 		}
 		return "", false
 	}
@@ -57,6 +70,11 @@ func TestEnvSwapping(t *testing.T) {
 		"foo ${DOES_NOT_EXIST::} baz":                                              {result: "foo : baz"},
 		`${DOES_NOT_EXIST:${BENTHOS.TEST}}`:                                        {result: "${BENTHOS.TEST}"},
 		`${BENTHOS.TEST.B64|base64decode}`:                                         {result: "foobar"},
+		"foo ${BENTHOS.TEST.CR} baz":                                               {result: `foo test\rbar baz`},
+		"foo ${BENTHOS.TEST.CRLF} baz":                                             {result: `foo test\r\nbar\r\n baz`},
+		"foo ${BENTHOS.TEST.UNICODE} baz":                                          {result: `foo a\Nb\Lc\Pd baz`},
+		`${BENTHOS.TEST.B64CRLF|base64decode}`:                                     {result: "foobar"},
+		`${BENTHOS.TEST.B64BREAKS|base64decode}`:                                   {result: `a\rb\nc\Ld`},
 		`${BENTHOS.TEST.B64:foo|base64decode}`:                                     {result: "foobar"},
 		`${BENTHOS.TEST.B64:|base64decode}`:                                        {result: "foobar"},
 		`${BENTHOS.TEST.B64:foo|bar|base64decode}`:                                 {result: "foobar"},
@@ -79,4 +97,28 @@ func TestEnvSwapping(t *testing.T) {
 			assert.Equal(t, exp.result, string(out))
 		}
 	}
+}
+
+// FuzzEnvVarValueHasNoLineBreak checks that no value, plain or base64
+// decoded, puts a character that YAML reads as a line break into the config.
+func FuzzEnvVarValueHasNoLineBreak(f *testing.F) {
+	for _, seed := range []string{
+		"plain", "a\nb", "a\rb\r", "a\r\nb\r\n", "\r", "\r\r\n\r",
+		"a\u0085b", "a\u2028b", "a\u2029b", "\\\r", "\\\n", "\xc2", "\xe2\x80", "\x85",
+	} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, value string) {
+		rdr := NewReader("", nil, OptUseEnvLookupFunc(func(_ context.Context, name string) (string, bool) {
+			if name == "ENCODED" {
+				return base64.StdEncoding.EncodeToString([]byte(value)), true
+			}
+			return value, true
+		}))
+		out, err := rdr.ReplaceEnvVariables(t.Context(), []byte("${PLAIN}|${ENCODED|base64decode}|${MISSING:}"))
+		require.NoError(t, err)
+		for _, lineBreak := range []string{"\n", "\r", "\u0085", "\u2028", "\u2029"} {
+			assert.NotContains(t, string(out), lineBreak)
+		}
+	})
 }
