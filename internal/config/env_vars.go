@@ -1,4 +1,4 @@
-// Copyright 2025 Redpanda Data, Inc.
+// Copyright 2026 Redpanda Data, Inc.
 
 package config
 
@@ -10,11 +10,23 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 var (
 	envRegex        = regexp.MustCompile(`\${[0-9A-Za-z_.]+(:((\${[^}]+})|[^}])*)?(?:\|[0-9A-Za-z]+)?}`)
 	escapedEnvRegex = regexp.MustCompile(`\${({[0-9A-Za-z_.]+(:((\${[^}]+})|[^}])*)?})}`)
+)
+
+// lineBreakReplacer replaces each character that YAML reads as a line break
+// with its escape in a double quoted YAML string. A substituted value with a
+// line break could otherwise end the line it is on and add config of its own.
+var lineBreakReplacer = strings.NewReplacer(
+	"\n", `\n`,
+	"\r", `\r`,
+	"\u0085", `\N`,
+	"\u2028", `\L`,
+	"\u2029", `\P`,
 )
 
 // ErrMissingEnvVars is returned when attempting environment variable
@@ -54,7 +66,7 @@ func (r *Reader) ReplaceEnvVariables(ctx context.Context, inBytes []byte) (repla
 		var value string
 		var ok bool
 		if len(content) > 3 {
-			var funcName string
+			var name, funcName string
 			if colonIndex := bytes.IndexByte(content, ':'); colonIndex == -1 {
 				envVarSpecifier := content[2 : len(content)-1]
 
@@ -64,7 +76,8 @@ func (r *Reader) ReplaceEnvVariables(ctx context.Context, inBytes []byte) (repla
 					funcName = string(envVarSpecifier[pipeIndex+1:])
 				}
 
-				if value, ok = r.envLookupFunc(ctx, string(varName)); !ok {
+				name = string(varName)
+				if value, ok = r.envLookupFunc(ctx, name); !ok {
 					missingVarsErr.Variables = append(missingVarsErr.Variables, string(varName))
 				}
 			} else {
@@ -76,7 +89,8 @@ func (r *Reader) ReplaceEnvVariables(ctx context.Context, inBytes []byte) (repla
 					funcName = string(remaining[pipeIndex+1:])
 				}
 
-				value, _ = r.envLookupFunc(ctx, string(varName))
+				name = string(varName)
+				value, _ = r.envLookupFunc(ctx, name)
 				if value == "" {
 					value = string(defaultVal)
 				}
@@ -96,13 +110,20 @@ func (r *Reader) ReplaceEnvVariables(ctx context.Context, inBytes []byte) (repla
 					err = fmt.Errorf("unknown env var decode function: %s", funcName)
 				}
 			}
+			// The line breaks are found one value at a time. Bytes that are
+			// not a character on their own could make one up with the bytes
+			// of the value next to them.
+			if err == nil && !utf8.ValidString(value) {
+				err = fmt.Errorf("value of env var %s is not valid UTF-8", name)
+			}
 			if err != nil {
 				errs = append(errs, err)
 			}
 
-			// Escape newlines, otherwise there's no way that they would work
-			// within a config.
-			value = strings.ReplaceAll(value, "\n", "\\n")
+			// A carriage return at the end of a value comes from a file
+			// with CRLF line ends. In a field with no quotes its escape
+			// would stay as text, so it is removed.
+			value = lineBreakReplacer.Replace(strings.TrimRight(value, "\r"))
 		}
 		return []byte(value)
 	})
