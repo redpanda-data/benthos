@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 var (
@@ -65,7 +66,7 @@ func (r *Reader) ReplaceEnvVariables(ctx context.Context, inBytes []byte) (repla
 		var value string
 		var ok bool
 		if len(content) > 3 {
-			var funcName string
+			var name, funcName string
 			if colonIndex := bytes.IndexByte(content, ':'); colonIndex == -1 {
 				envVarSpecifier := content[2 : len(content)-1]
 
@@ -75,7 +76,8 @@ func (r *Reader) ReplaceEnvVariables(ctx context.Context, inBytes []byte) (repla
 					funcName = string(envVarSpecifier[pipeIndex+1:])
 				}
 
-				if value, ok = r.envLookupFunc(ctx, string(varName)); !ok {
+				name = string(varName)
+				if value, ok = r.envLookupFunc(ctx, name); !ok {
 					missingVarsErr.Variables = append(missingVarsErr.Variables, string(varName))
 				}
 			} else {
@@ -87,7 +89,8 @@ func (r *Reader) ReplaceEnvVariables(ctx context.Context, inBytes []byte) (repla
 					funcName = string(remaining[pipeIndex+1:])
 				}
 
-				value, _ = r.envLookupFunc(ctx, string(varName))
+				name = string(varName)
+				value, _ = r.envLookupFunc(ctx, name)
 				if value == "" {
 					value = string(defaultVal)
 				}
@@ -106,6 +109,12 @@ func (r *Reader) ReplaceEnvVariables(ctx context.Context, inBytes []byte) (repla
 				if funcName != "" {
 					err = fmt.Errorf("unknown env var decode function: %s", funcName)
 				}
+			}
+			// The line breaks are found one value at a time. Bytes that are
+			// not a character on their own could make one up with the bytes
+			// of the value next to them.
+			if err == nil && !utf8.ValidString(value) {
+				err = fmt.Errorf("value of env var %s is not valid UTF-8", name)
 			}
 			if err != nil {
 				errs = append(errs, err)

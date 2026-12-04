@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -22,6 +23,14 @@ func TestEnvSwapping(t *testing.T) {
 			return "test\nbar", true
 		case "BENTHOS.TEST.B64":
 			return "Zm9vYmFy", true
+		case "BENTHOS.TEST.HALF.A":
+			// The two halves of U+0085.
+			return "\xc2", true
+		case "BENTHOS.TEST.HALF.B":
+			return "\x85", true
+		case "BENTHOS.TEST.B64INVALID":
+			// Decodes to the byte 0xc2.
+			return "wg==", true
 		case "BENTHOS.TEST.CR":
 			return "test\rbar\r", true
 		case "BENTHOS.TEST.CRLF":
@@ -70,6 +79,8 @@ func TestEnvSwapping(t *testing.T) {
 		"foo ${DOES_NOT_EXIST::} baz":                                              {result: "foo : baz"},
 		`${DOES_NOT_EXIST:${BENTHOS.TEST}}`:                                        {result: "${BENTHOS.TEST}"},
 		`${BENTHOS.TEST.B64|base64decode}`:                                         {result: "foobar"},
+		"foo ${BENTHOS.TEST.HALF.A}${BENTHOS.TEST.HALF.B} baz":                     {errContains: "value of env var BENTHOS.TEST.HALF.A is not valid UTF-8"},
+		`${BENTHOS.TEST.B64INVALID|base64decode}`:                                  {errContains: "value of env var BENTHOS.TEST.B64INVALID is not valid UTF-8"},
 		"foo ${BENTHOS.TEST.CR} baz":                                               {result: `foo test\rbar baz`},
 		"foo ${BENTHOS.TEST.CRLF} baz":                                             {result: `foo test\r\nbar\r\n baz`},
 		"foo ${BENTHOS.TEST.UNICODE} baz":                                          {result: `foo a\Nb\Lc\Pd baz`},
@@ -99,23 +110,39 @@ func TestEnvSwapping(t *testing.T) {
 	}
 }
 
-// FuzzEnvVarValueHasNoLineBreak checks that no value, plain or base64
-// decoded, puts a character that YAML reads as a line break into the config.
+// FuzzEnvVarValueHasNoLineBreak checks that no values, plain or base64
+// decoded, put a character that YAML reads as a line break into the config.
+// The values sit next to each other, so the bytes of one could make up a line
+// break with the bytes of the next.
 func FuzzEnvVarValueHasNoLineBreak(f *testing.F) {
 	for _, seed := range []string{
 		"plain", "a\nb", "a\rb\r", "a\r\nb\r\n", "\r", "\r\r\n\r",
-		"a\u0085b", "a\u2028b", "a\u2029b", "\\\r", "\\\n", "\xc2", "\xe2\x80", "\x85",
+		"a\u0085b", "a\u2028b", "a\u2029b", "\\\r", "\\\n",
 	} {
-		f.Add(seed)
+		f.Add(seed, seed)
 	}
-	f.Fuzz(func(t *testing.T, value string) {
+	f.Add("\xc2", "\x85")
+	f.Add("\xe2", "\x80\xa8")
+	f.Add("\xe2\x80", "\xa9")
+	f.Fuzz(func(t *testing.T, a, b string) {
 		rdr := NewReader("", nil, OptUseEnvLookupFunc(func(_ context.Context, name string) (string, bool) {
-			if name == "ENCODED" {
-				return base64.StdEncoding.EncodeToString([]byte(value)), true
+			switch name {
+			case "A":
+				return a, true
+			case "B":
+				return b, true
+			case "ENCODED_A":
+				return base64.StdEncoding.EncodeToString([]byte(a)), true
+			case "ENCODED_B":
+				return base64.StdEncoding.EncodeToString([]byte(b)), true
 			}
-			return value, true
+			return "", false
 		}))
-		out, err := rdr.ReplaceEnvVariables(t.Context(), []byte("${PLAIN}|${ENCODED|base64decode}|${MISSING:}"))
+		out, err := rdr.ReplaceEnvVariables(t.Context(), []byte("${A}${B}${ENCODED_A|base64decode}${ENCODED_B|base64decode}${MISSING:}${A}"))
+		if !utf8.ValidString(a) || !utf8.ValidString(b) {
+			require.ErrorContains(t, err, "is not valid UTF-8")
+			return
+		}
 		require.NoError(t, err)
 		for _, lineBreak := range []string{"\n", "\r", "\u0085", "\u2028", "\u2029"} {
 			assert.NotContains(t, string(out), lineBreak)
