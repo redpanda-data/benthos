@@ -1,4 +1,4 @@
-// Copyright 2025 Redpanda Data, Inc.
+// Copyright 2026 Redpanda Data, Inc.
 
 package service
 
@@ -56,7 +56,9 @@ type BatchProcessor interface {
 	//
 	// The Message types returned MUST be derived from the provided messages,
 	// and CANNOT be custom instantiations of Message. In order to copy the
-	// provided messages use the Copy method.
+	// provided messages use the Copy method. A derived message is how a later
+	// failure is attributed to its source when messages are removed or
+	// reordered.
 	ProcessBatch(context.Context, MessageBatch) ([]MessageBatch, error)
 
 	Closer
@@ -202,9 +204,19 @@ func (o *OwnedProcessor) Close(ctx context.Context) error {
 // However, for general processing errors unrelated to context cancellation the
 // errors are marked against individual messages with the `SetError` method and
 // processing continues against subsequent processors.
+//
+// The exception is when the provided context was given to the calling
+// component by a stream with strict error handling enabled. In that case a
+// message that has failed a processing step skips the remaining processors,
+// which is decided for each message individually, and a processor that acts
+// across a batch is given only the messages that have not failed.
 func ExecuteProcessors(ctx context.Context, processors []*OwnedProcessor, inbatches ...MessageBatch) ([]MessageBatch, error) {
 	if len(processors) == 0 {
 		return inbatches, nil
+	}
+
+	if processor.IsStrict(ctx) {
+		return executeProcessorsStrict(ctx, processors, inbatches)
 	}
 
 	proc := processors[0]
@@ -220,6 +232,37 @@ func ExecuteProcessors(ctx context.Context, processors []*OwnedProcessor, inbatc
 	}
 
 	return ExecuteProcessors(ctx, processors[1:], nextBatches...)
+}
+
+func executeProcessorsStrict(ctx context.Context, processors []*OwnedProcessor, inbatches []MessageBatch) ([]MessageBatch, error) {
+	iProcs := make([]processor.V1, len(processors))
+	for i, p := range processors {
+		iProcs[i] = p.p
+	}
+
+	iBatches := make([]message.Batch, len(inbatches))
+	for i, batch := range inbatches {
+		iBatch := make(message.Batch, len(batch))
+		for j, msg := range batch {
+			iBatch[j] = msg.part
+		}
+		iBatches[i] = iBatch
+	}
+
+	iResults, err := processor.ExecuteAll(ctx, iProcs, iBatches...)
+	if err != nil {
+		return nil, err
+	}
+
+	results := make([]MessageBatch, len(iResults))
+	for i, iBatch := range iResults {
+		batch := make(MessageBatch, len(iBatch))
+		for j, part := range iBatch {
+			batch[j] = NewInternalMessage(part)
+		}
+		results[i] = batch
+	}
+	return results, nil
 }
 
 type processorUnwrapper struct {

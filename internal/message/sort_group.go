@@ -1,4 +1,4 @@
-// Copyright 2025 Redpanda Data, Inc.
+// Copyright 2026 Redpanda Data, Inc.
 
 package message
 
@@ -50,6 +50,18 @@ func (g *SortGroup) GetIndex(p *Part) int {
 	return v.IndexForGroup(g)
 }
 
+// WalkSortGroups calls fn with each sort group the message part is associated
+// with, newest first, along with the index of the part within that group.
+func WalkSortGroups(p *Part, fn func(g *SortGroup, index int)) {
+	v, ok := p.GetContext().Value(tagKey).(tagChecker)
+	if !ok {
+		return
+	}
+	v.Walk(func(g groupType, index int) {
+		fn(g, index)
+	})
+}
+
 // TopLevelSortGroup returns the newest sort group to be associated with the
 // given message part, or nil if there is none.
 func TopLevelSortGroup(p *Part) *SortGroup {
@@ -79,6 +91,7 @@ type tagChecker interface {
 	TopLevelGroup() groupType
 	IndexForGroup(g groupType) int
 	HasTag(t tagType) bool
+	Walk(fn func(g groupType, index int))
 }
 
 type tagValue struct {
@@ -98,6 +111,13 @@ func (t tagValue) IndexForGroup(g groupType) int {
 		return t.previous.IndexForGroup(g)
 	}
 	return -1
+}
+
+func (t tagValue) Walk(fn func(g groupType, index int)) {
+	fn(t.tag.Group, t.tag.Index)
+	if t.previous != nil {
+		t.previous.Walk(fn)
+	}
 }
 
 func (t tagValue) HasTag(tag tagType) bool {

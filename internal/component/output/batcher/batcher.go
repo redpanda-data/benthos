@@ -1,4 +1,4 @@
-// Copyright 2025 Redpanda Data, Inc.
+// Copyright 2026 Redpanda Data, Inc.
 
 package batcher
 
@@ -10,6 +10,7 @@ import (
 
 	"github.com/Jeffail/shutdown"
 
+	"github.com/redpanda-data/benthos/v4/internal/batch"
 	"github.com/redpanda-data/benthos/v4/internal/batch/policy"
 	"github.com/redpanda-data/benthos/v4/internal/batch/policy/batchconfig"
 	"github.com/redpanda-data/benthos/v4/internal/bundle"
@@ -30,6 +31,7 @@ type Impl struct {
 	batcher *policy.Batcher
 
 	childWritesInOrder bool
+	strict             bool
 
 	messagesIn  <-chan message.Transaction
 	messagesOut chan message.Transaction
@@ -73,6 +75,7 @@ func New(batcher *policy.Batcher, child output.Streamed, mgr bundle.NewManagemen
 		log:         mgr.Logger(),
 		child:       child,
 		batcher:     batcher,
+		strict:      mgr.Strict(),
 		messagesOut: make(chan message.Transaction),
 		shutSig:     shutdown.NewSignaller(),
 	}
@@ -121,6 +124,46 @@ func (m *Impl) loop() {
 		}
 	}
 
+	mRejected := m.stats.GetCounter("output_rejected")
+
+	// rejectFailed applies strict error handling to a transaction before it
+	// joins the batch. Messages that have already failed a processing step are
+	// rejected (nacked) here, individually, rather than being buffered: once
+	// messages have been combined by the batch processors a rejection further
+	// downstream can no longer be attributed to the transactions it came from,
+	// which would cause messages that were written to be delivered again.
+	//
+	// Returns the messages to buffer along with the acknowledgement to resolve
+	// them with, or false when nothing remains to be buffered.
+	rejectFailed := func(tran message.Transaction) (message.Batch, func(context.Context, error) error, bool) {
+		rejection := batch.RejectFailedMessages(tran.Payload)
+		if rejection == nil {
+			return tran.Payload, tran.Ack, true
+		}
+		mRejected.Incr(int64(rejection.Rejected))
+		m.log.Warn("%s", rejection.LogMessage("ahead of output batching"))
+
+		if m.childWritesInOrder {
+			// A rejected message will not be written as part of this
+			// delivery, so nothing behind it needs to be held back for it.
+			for _, p := range tran.Payload {
+				if p.ErrorGet() != nil {
+					message.OrderingSettled(p)
+				}
+			}
+		}
+
+		if len(rejection.Forward) == 0 {
+			closeLeisureCtx, done := m.shutSig.SoftStopCtx(context.Background())
+			defer done()
+			_ = rejection.Ack(closeLeisureCtx, tran.Ack, nil)
+			return nil, nil, false
+		}
+		return rejection.Forward, func(ctx context.Context, werr error) error {
+			return rejection.Ack(ctx, tran.Ack, werr)
+		}, true
+	}
+
 	var pendingTrans []*transaction.Tracked
 	for !m.shutSig.IsSoftStopSignalled() {
 		if nextTimedBatchChan == nil {
@@ -145,7 +188,14 @@ func (m *Impl) loop() {
 					}
 				}
 			} else {
-				trackedTran := transaction.NewTracked(tran.Payload, tran.Ack)
+				payload, ackFn := tran.Payload, tran.Ack
+				if m.strict {
+					var remaining bool
+					if payload, ackFn, remaining = rejectFailed(tran); !remaining {
+						continue
+					}
+				}
+				trackedTran := transaction.NewTracked(payload, ackFn)
 				_ = trackedTran.Message().Iter(func(i int, p *message.Part) error {
 					if m.batcher.Add(p) {
 						flushBatch = true
@@ -185,6 +235,22 @@ func (m *Impl) loop() {
 			resolvePending(pendingTrans, nil)
 			pendingTrans = nil
 			continue
+		}
+		if m.strict {
+			// A message can also fail within the batch processors. When they
+			// have combined or removed messages as well, nothing is written and
+			// the whole batch is rejected, see UnattributableFailure.
+			if err := transaction.UnattributableFailure(sendMsg, pendingTrans); err != nil {
+				m.log.Error("Batch processors resulted in failed messages, the batch has been dropped: %v\n", err)
+				for _, p := range sendMsg {
+					if p.ErrorGet() != nil {
+						mRejected.Incr(1)
+					}
+				}
+				resolvePending(pendingTrans, err)
+				pendingTrans = nil
+				continue
+			}
 		}
 
 		resChan := make(chan error)

@@ -1,4 +1,4 @@
-// Copyright 2025 Redpanda Data, Inc.
+// Copyright 2026 Redpanda Data, Inc.
 
 package config
 
@@ -75,7 +75,7 @@ func observabilityFields() docs.FieldSpecs {
 		docs.FieldString(fieldSystemCloseDelay, "A period of time to wait for metrics and traces to be pulled or pushed from the process.").HasDefault("0s"),
 		docs.FieldString(fieldSystemCloseTimeout, "The maximum period of time to wait for a clean shutdown. If this time is exceeded Redpanda Connect will forcefully close.").HasDefault("20s"),
 		docs.FieldObject(fieldErrorHandling, "Configures engine-wide error handling behaviour.").WithChildren(
-			docs.FieldBool(fieldErrorHandlingStrict, "When enabled, a processing error is terminal for the affected message: it skips the remaining processors in its pipeline and is rejected (nacked) at the output rather than written. To recover from an expected error, wrap the fallible step within a `try_catch` processor (or a `retry` processor for transient failures); a standalone `catch` does not recover messages under this mode, as the failed message short-circuits past it. This setting will become the default and only behaviour in the next major version.").HasDefault(false),
+			docs.FieldBool(fieldErrorHandlingStrict, "When enabled, a processing error is terminal for the affected message: it skips the remaining processors in its pipeline and is rejected (nacked) at the output rather than written. To recover from an expected error, wrap the fallible step within a `try_catch` processor, or within a `retry` processor for transient failures. A standalone `catch` does not recover messages under this mode, because the failed message short-circuits past it. This applies to each message of a batch, so a processor that acts across a batch is given only the messages that have not failed. If `batching` processors fail a message and also combine or remove messages, the whole batch is rejected. This setting will become the default and only behaviour in the next major version.").HasDefault(false),
 		).Advanced(),
 	}
 }

@@ -15,6 +15,17 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- A message returned by a processor that removes, reorders or regroups the messages of a batch (a `mapping` that deletes, `split`, `group_by`, `group_by_value`, `select_parts`) was given the context of whichever message had been at its position in the batch. A later failure was then attributed to the wrong source message: that message was delivered again, and the one that failed was acknowledged without being written. A message now keeps the context of the message it was derived from. (@Jeffail)
+- The count of messages that an `archive` was made from is no longer discarded, which outputs use for the `output_sent` metric. (@Jeffail)
+- With `error_handling.strict` enabled, whether a failed message skipped the remaining processors was decided from the first message of its batch, so a failed message elsewhere in the batch could be combined, rewritten or dropped and then acknowledged, and a failed first message caused the messages behind it to be written unprocessed. This is now decided for each message, and a processor that acts across a batch is given only the messages that have not failed. (@Jeffail)
+- With `error_handling.strict` enabled, the processors of a `batching` policy now skip a message that has failed, and a message that has already failed is rejected before it joins the batch of an input or output. A batch is rejected whole when a message fails within `batching` processors that also combine or remove messages. (@Jeffail)
+- With `error_handling.strict` enabled, a `while` processor makes its `check` against the messages that have not failed, and a `branch` processor reports an alignment error when its child processors move a failed message. (@Jeffail)
+- The `try_catch` processor no longer runs its `catch` processors on messages that did not fail when a processor within it expands a message into several. (@Jeffail)
+- When pipeline processors return more than one batch, an output error that identifies the messages that failed is now applied to those messages alone rather than to every message that shared a batch with them. (@Jeffail)
+- An input with a `batching` policy no longer acknowledges a message that a processor expanded into several when one of those other than the first is rejected. (@Jeffail)
+- With `error_handling.strict` enabled, the `cached` processor no longer stores the result of a message that failed. (@Jeffail)
+- Go API: `ExecuteProcessors` now applies strict error handling when it is given the context of a stream that has it enabled, which also covers the child processors of the `cached` processor. (@Jeffail)
+- The `memory` cache no longer rejects an `add` of a key whose TTL has expired. A `dedupe` processor that saw a key again and again could drop it forever; a key now passes again once its TTL ends. (@squiidz)
 - `http_client` input: with `stream.enabled`, messages now carry the metadata selected by `extract_headers`, which was previously ignored in streaming mode.
 
 ## 4.85.0 - 2026-11-17
