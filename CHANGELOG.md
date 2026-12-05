@@ -26,6 +26,7 @@ All notable changes to this project will be documented in this file.
 - With `error_handling.strict` enabled, the `cached` processor no longer stores the result of a message that failed. (@Jeffail)
 - Go API: `ExecuteProcessors` now applies strict error handling when it is given the context of a stream that has it enabled, which also covers the child processors of the `cached` processor. (@Jeffail)
 - The `memory` cache no longer rejects an `add` of a key whose TTL has expired. A `dedupe` processor that saw a key again and again could drop it forever; a key now passes again once its TTL ends. (@squiidz)
+- `http_client` input: with `stream.enabled`, messages now carry the metadata selected by `extract_headers`, which was previously ignored in streaming mode.
 
 ## 4.85.0 - 2026-11-17
 
