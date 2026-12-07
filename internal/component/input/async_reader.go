@@ -169,8 +169,19 @@ func (r *AsyncReader) loop() {
 	mConn.Incr(1)
 	r.connection.Store(component.ConnectionActive(r.mgr))
 
+	acknowledge := func(fn AsyncAckFn, res error) {
+		if err := fn(closeNowCtx, res); err != nil {
+			r.mgr.Logger().Error("Failed to acknowledge message: %v\n", err)
+		}
+	}
+
 	for {
 		msg, ackFn, err := r.reader.ReadBatch(closeAtLeisureCtx)
+
+		// An empty poll can still hold resources until it is acknowledged.
+		if err == nil && len(msg) == 0 && ackFn != nil {
+			pendingAcks.Go(func() { acknowledge(ackFn, nil) })
+		}
 
 		// If our reader says it is not connected.
 		if errors.Is(err, component.ErrNotConnected) {
@@ -252,9 +263,7 @@ func (r *AsyncReader) loop() {
 			mLatency.Timing(time.Since(startedAt).Nanoseconds())
 			tracing.FinishSpans(m)
 
-			if err = aFn(closeNowCtx, res); err != nil {
-				r.mgr.Logger().Error("Failed to acknowledge message: %v\n", err)
-			}
+			acknowledge(aFn, res)
 		}(msg, ackFn, resChan)
 	}
 }

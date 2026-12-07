@@ -5,6 +5,10 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Fixed
+
+- Batch inputs now receive an acknowledgement for successful empty reads, allowing polling inputs to release resources even when there are no messages to process. (@mayuriphad)
+
 ## 4.86.0 - 2026-12-07
 
 ### Added
