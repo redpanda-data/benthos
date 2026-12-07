@@ -29,6 +29,7 @@ All notable changes to this project will be documented in this file.
 - Go API: `ExecuteProcessors` now applies strict error handling when it is given the context of a stream that has it enabled, which also covers the child processors of the `cached` processor. (@Jeffail)
 - A value substituted for `${NAME}` in a config that holds a carriage return, next line (U+0085), line separator (U+2028) or paragraph separator (U+2029) no longer ends the line it is on, which let the rest of the value be read as config. These are now escaped as a line feed already was, and a carriage return at the end of a value is removed. A value that is not valid UTF-8 is now an error. (@Jeffail)
 - The `memory` cache no longer rejects an `add` of a key whose TTL has expired. A `dedupe` processor that saw a key again and again could drop it forever; a key now passes again once its TTL ends. (@squiidz)
+- `http_client` input: with `stream.enabled`, messages now carry the metadata selected by `extract_headers`, which was previously ignored in streaming mode.
 
 ## 4.85.0 - 2026-11-17
 
