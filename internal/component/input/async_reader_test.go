@@ -18,6 +18,7 @@ import (
 
 	"github.com/redpanda-data/benthos/v4/internal/component"
 	"github.com/redpanda-data/benthos/v4/internal/component/input"
+	"github.com/redpanda-data/benthos/v4/internal/component/metrics"
 	"github.com/redpanda-data/benthos/v4/internal/manager/mock"
 	"github.com/redpanda-data/benthos/v4/internal/message"
 )
@@ -843,6 +844,108 @@ func TestAsyncReaderConnLostRedialsWhenMaxRetriesZero(t *testing.T) {
 }
 
 //------------------------------------------------------------------------------
+
+func TestAsyncReaderConnectionMetricsHaveComponentLabel(t *testing.T) {
+	tCtx, done := context.WithTimeout(t.Context(), time.Second*5)
+	defer done()
+
+	localMetrics := metrics.NewLocal()
+	mgr := mock.NewManager()
+	mgr.M = metrics.NewNamespaced(localMetrics).WithLabels("label", "", "path", "root.input")
+
+	readerImpl := newMockAsyncReader()
+	r, err := input.NewAsyncReader("my_kafka_input", readerImpl, mgr)
+	require.NoError(t, err)
+
+	r.TriggerStartConsuming()
+
+	select {
+	case readerImpl.connChan <- nil:
+	case <-time.After(time.Second):
+		t.Fatal("Timed out waiting for connection")
+	}
+
+	r.TriggerStopConsuming()
+	close(readerImpl.readChan)
+	close(readerImpl.connChan)
+	require.NoError(t, r.WaitForClose(tCtx))
+
+	counters := localMetrics.GetCounters()
+	assert.Equal(t, int64(1), counters[`input_connection_up{component="my_kafka_input",label="",path="root.input"}`])
+}
+
+func TestAsyncReaderFailedConnectionMetricsHaveComponentLabel(t *testing.T) {
+	localMetrics := metrics.NewLocal()
+	mgr := mock.NewManager()
+	mgr.M = metrics.NewNamespaced(localMetrics).WithLabels("label", "", "path", "root.input")
+
+	readerImpl := newMockAsyncReader()
+	r, err := input.NewAsyncReader("my_kafka_input", readerImpl, mgr)
+	require.NoError(t, err)
+
+	r.TriggerStartConsuming()
+
+	// Send a failed connection then a successful one
+	select {
+	case readerImpl.connChan <- errors.New("connection refused"):
+	case <-time.After(time.Second):
+		t.Fatal("Timed out")
+	}
+	select {
+	case readerImpl.connChan <- nil:
+	case <-time.After(time.Second * 2):
+		t.Fatal("Timed out waiting for reconnect")
+	}
+
+	r.TriggerStopConsuming()
+	close(readerImpl.readChan)
+
+	ctx, done := context.WithTimeout(t.Context(), time.Second*5)
+	defer done()
+	require.NoError(t, r.WaitForClose(ctx))
+
+	counters := localMetrics.GetCounters()
+	assert.Equal(t, int64(1), counters[`input_connection_failed{component="my_kafka_input",label="",path="root.input"}`])
+}
+
+func TestAsyncReaderLostConnectionMetricsHaveComponentLabel(t *testing.T) {
+	localMetrics := metrics.NewLocal()
+	mgr := mock.NewManager()
+	mgr.M = metrics.NewNamespaced(localMetrics).WithLabels("label", "", "path", "root.input")
+
+	readerImpl := newMockAsyncReader()
+	r, err := input.NewAsyncReader("my_kafka_input", readerImpl, mgr)
+	require.NoError(t, err)
+
+	r.TriggerStartConsuming()
+
+	// Connect successfully, then signal a lost connection, then reconnect
+	select {
+	case readerImpl.connChan <- nil:
+	case <-time.After(time.Second):
+		t.Fatal("Timed out waiting for connection")
+	}
+	select {
+	case readerImpl.readChan <- component.ErrNotConnected:
+	case <-time.After(time.Second):
+		t.Fatal("Timed out triggering lost connection")
+	}
+	select {
+	case readerImpl.connChan <- nil:
+	case <-time.After(time.Second * 2):
+		t.Fatal("Timed out waiting for reconnect")
+	}
+
+	r.TriggerStopConsuming()
+	close(readerImpl.readChan)
+
+	ctx, done := context.WithTimeout(t.Context(), time.Second*5)
+	defer done()
+	require.NoError(t, r.WaitForClose(ctx))
+
+	counters := localMetrics.GetCounters()
+	assert.GreaterOrEqual(t, counters[`input_connection_lost{component="my_kafka_input",label="",path="root.input"}`], int64(1))
+}
 
 func BenchmarkAsyncReaderGenerateN1(b *testing.B) {
 	benchmarkAsyncReaderGenerateN(b, 1)
