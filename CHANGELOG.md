@@ -5,6 +5,10 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Fixed
+
+- The streams mode API no longer returns secrets in plain text from `GET /streams/{id}`: secret fields, including those set with environment variables, and URLs that contain a password are replaced with `!!!SECRET_SCRUBBED!!!`. A config that contains this placeholder is rejected by `POST`, `PUT` and `PATCH`, so that writing a config read from the API back cannot replace a secret with the placeholder. (@squiidz)
+
 ## 4.86.0 - 2026-12-07
 
 ### Added

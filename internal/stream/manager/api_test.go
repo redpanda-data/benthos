@@ -1015,3 +1015,142 @@ output:
 		return response.Code == http.StatusServiceUnavailable
 	}, time.Second*10, time.Millisecond*50)
 }
+
+func TestTypeAPIGetScrubsSecrets(t *testing.T) {
+	const (
+		scrubbed   = "!!!SECRET_SCRUBBED!!!"
+		envSecret  = "s3cr3t-from-env"
+		urlSecret  = "s3cr3t-in-url"
+		rawPayload = `
+input:
+  inproc: scrub_secrets_test
+output:
+  http_client:
+    url: http://localhost:1/post
+    verb: PUT
+    oauth2:
+      token_url: http://admin:s3cr3t-in-url@localhost:1/token
+    basic_auth:
+      enabled: true
+      username: admin
+      password: ${STREAM_API_SCRUB_TEST_PASSWORD}
+`
+	)
+	t.Setenv("STREAM_API_SCRUB_TEST_PASSWORD", envSecret)
+
+	res, err := bmanager.New(bmanager.NewResourceConfig())
+	require.NoError(t, err)
+
+	mgr := manager.New(res)
+	t.Cleanup(func() {
+		_ = mgr.Stop(t.Context())
+	})
+
+	r := router(mgr)
+
+	do := func(verb, url string, payload any) *httptest.ResponseRecorder {
+		t.Helper()
+		response := httptest.NewRecorder()
+		r.ServeHTTP(response, genRequest(verb, url, payload))
+		return response
+	}
+
+	storedSecrets := func() (password, url any) {
+		t.Helper()
+		info, err := mgr.Read("foo")
+		require.NoError(t, err)
+		conf := info.Config()
+		gObj := gabs.Wrap(conf.GetRawSource())
+		return gObj.S("output", "http_client", "basic_auth", "password").Data(),
+			gObj.S("output", "http_client", "oauth2", "token_url").Data()
+	}
+	requireSecretsKept := func() {
+		t.Helper()
+		password, url := storedSecrets()
+		require.Equal(t, envSecret, password)
+		require.Equal(t, "http://admin:"+urlSecret+"@localhost:1/token", url)
+	}
+
+	response := do("POST", "/streams/foo", rawPayload)
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	requireSecretsKept()
+
+	// Secrets are not returned, everything else is.
+	response = do("GET", "/streams/foo", nil)
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+
+	body := response.Body.String()
+	assert.NotContains(t, body, envSecret)
+	assert.NotContains(t, body, urlSecret)
+
+	var got getBody
+	require.NoError(t, json.Unmarshal([]byte(body), &got))
+	assert.True(t, got.Active)
+
+	gConf := gabs.Wrap(got.Config)
+	assert.Equal(t, scrubbed, gConf.S("output", "http_client", "basic_auth", "password").Data())
+	assert.Equal(t, scrubbed, gConf.S("output", "http_client", "oauth2", "token_url").Data())
+	assert.Equal(t, "http://localhost:1/post", gConf.S("output", "http_client", "url").Data())
+	assert.Equal(t, "admin", gConf.S("output", "http_client", "basic_auth", "username").Data())
+	assert.Equal(t, "PUT", gConf.S("output", "http_client", "verb").Data())
+	assert.Equal(t, "scrub_secrets_test", gConf.S("input", "inproc").Data())
+
+	// Reading does not alter the stored config.
+	requireSecretsKept()
+
+	// Writing a scrubbed config back is rejected rather than replacing the
+	// secrets with the placeholder.
+	response = do("PUT", "/streams/foo", got.Config)
+	require.Equal(t, http.StatusBadRequest, response.Code, response.Body.String())
+	assert.Contains(t, response.Body.String(), scrubbed)
+	requireSecretsKept()
+
+	response = do("PUT", "/streams/foo?chilled=true", got.Config)
+	require.Equal(t, http.StatusBadRequest, response.Code, response.Body.String())
+	requireSecretsKept()
+
+	response = do("POST", "/streams/bar", got.Config)
+	require.Equal(t, http.StatusBadRequest, response.Code, response.Body.String())
+	assert.Contains(t, response.Body.String(), scrubbed)
+
+	response = do("POST", "/streams", map[string]any{"foo": got.Config})
+	require.Equal(t, http.StatusBadRequest, response.Code, response.Body.String())
+	assert.Contains(t, response.Body.String(), scrubbed)
+	requireSecretsKept()
+
+	response = do("POST", "/streams", map[string]any{"foo": harmlessConf(), "bar": got.Config})
+	require.Equal(t, http.StatusBadRequest, response.Code, response.Body.String())
+	requireSecretsKept()
+
+	response = do("PATCH", "/streams/foo", map[string]any{
+		"output": map[string]any{
+			"http_client": map[string]any{
+				"basic_auth": map[string]any{
+					"password": scrubbed,
+				},
+			},
+		},
+	})
+	require.Equal(t, http.StatusBadRequest, response.Code, response.Body.String())
+	assert.Contains(t, response.Body.String(), scrubbed)
+	requireSecretsKept()
+
+	// A patch that leaves the secret fields out keeps their values.
+	response = do("PATCH", "/streams/foo?timeout=5s", map[string]any{
+		"output": map[string]any{
+			"http_client": map[string]any{
+				"verb": "POST",
+			},
+		},
+	})
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	requireSecretsKept()
+
+	response = do("GET", "/streams/foo", nil)
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	assert.NotContains(t, response.Body.String(), envSecret)
+	assert.NotContains(t, response.Body.String(), urlSecret)
+	got = getBody{}
+	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &got))
+	assert.Equal(t, "POST", gabs.Wrap(got.Config).S("output", "http_client", "verb").Data())
+}
