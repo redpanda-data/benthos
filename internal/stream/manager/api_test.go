@@ -1154,3 +1154,82 @@ output:
 	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &got))
 	assert.Equal(t, "POST", gabs.Wrap(got.Config).S("output", "http_client", "verb").Data())
 }
+
+func TestTypeAPIGetScrubsNonStringSecrets(t *testing.T) {
+	const scrubbed = "!!!SECRET_SCRUBBED!!!"
+
+	t.Setenv("STREAM_API_SCRUB_TEST_NUMBER", "98765")
+	t.Setenv("STREAM_API_SCRUB_TEST_BOOL", "true")
+
+	tests := []struct {
+		name     string
+		password string
+		stored   any
+		leak     string
+	}{
+		{name: "number", password: "12345", stored: 12345, leak: "12345"},
+		{name: "float", password: "123.45", stored: 123.45, leak: "123.45"},
+		{name: "bool", password: "false", stored: false},
+		{name: "env var number", password: "${STREAM_API_SCRUB_TEST_NUMBER}", stored: 98765, leak: "98765"},
+		{name: "env var bool", password: "${STREAM_API_SCRUB_TEST_BOOL}", stored: true},
+		{name: "quoted number", password: `"12345"`, stored: "12345", leak: "12345"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			res, err := bmanager.New(bmanager.NewResourceConfig())
+			require.NoError(t, err)
+
+			mgr := manager.New(res)
+			t.Cleanup(func() {
+				_ = mgr.Stop(t.Context())
+			})
+
+			r := router(mgr)
+
+			do := func(verb, url string, payload any) *httptest.ResponseRecorder {
+				t.Helper()
+				response := httptest.NewRecorder()
+				r.ServeHTTP(response, genRequest(verb, url, payload))
+				return response
+			}
+
+			response := do("POST", "/streams/foo", `
+input:
+  inproc: scrub_secrets_test
+output:
+  http_client:
+    url: http://localhost:1/post
+    basic_auth:
+      enabled: true
+      username: admin
+      password: `+test.password+`
+`)
+			require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+
+			storedPassword := func() any {
+				t.Helper()
+				info, err := mgr.Read("foo")
+				require.NoError(t, err)
+				conf := info.Config()
+				return gabs.Wrap(conf.GetRawSource()).S("output", "http_client", "basic_auth", "password").Data()
+			}
+			require.Equal(t, test.stored, storedPassword())
+
+			response = do("GET", "/streams/foo", nil)
+			require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+			if test.leak != "" {
+				assert.NotContains(t, response.Body.String(), test.leak)
+			}
+
+			var got getBody
+			require.NoError(t, json.Unmarshal(response.Body.Bytes(), &got))
+
+			gConf := gabs.Wrap(got.Config)
+			assert.Equal(t, scrubbed, gConf.S("output", "http_client", "basic_auth", "password").Data())
+			assert.Equal(t, "admin", gConf.S("output", "http_client", "basic_auth", "username").Data())
+
+			// Reading does not alter the stored config.
+			require.Equal(t, test.stored, storedPassword())
+		})
+	}
+}
