@@ -1,4 +1,4 @@
-// Copyright 2025 Redpanda Data, Inc.
+// Copyright 2026 Redpanda Data, Inc.
 
 package pure
 
@@ -12,6 +12,7 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
+	"github.com/redpanda-data/benthos/v4/internal/component/processor"
 	"github.com/redpanda-data/benthos/v4/public/bloblang"
 	"github.com/redpanda-data/benthos/v4/public/service"
 )
@@ -24,17 +25,17 @@ func newCachedProcessorConfigSpec() *service.ConfigSpec {
 		Description("The format of the data when stored within the cache is a custom and versioned schema chosen to balance performance and storage space. It is therefore not possible to point this processor to a cache that is pre-populated with data that this processor has not created itself.").
 		Field(service.NewStringField("cache").Description("The cache resource to read and write processor results from.")).
 		Field(service.NewBloblangField("skip_on").
-			Description("A condition that can be used to skip caching the results from the processors.").
+			Description("A condition that can be used to skip caching the results from the processors.").Version("4.16.0").
 			Example("errored()").
 			Optional()).
 		Field(service.NewInterpolatedStringField("key").
-			Description("A key to be resolved for each message, if the key already exists in the cache then the cached result is used, otherwise the processors are applied and the result is cached under this key. The key could be static and therefore apply generally to all messages or it could be an interpolated expression that is potentially unique for each message.").
+			Description(`A key to be resolved for each message, if the key already exists in the cache then the cached result is used, otherwise the processors are applied and the result is cached under this key. The key could be static and therefore apply generally to all messages or it could be an interpolated expression that is potentially unique for each message.`).
 			Example("my_foo_result").
 			Example(`${! this.document.id }`).
 			Example(`${! meta("kafka_key") }`).
 			Example(`${! meta("kafka_topic") }`)).
 		Field(service.NewInterpolatedStringField("ttl").
-			Description("An optional expiry period to set for each cache entry. Some caches only have a general TTL and will therefore ignore this setting.").
+			Description(`An optional expiry period to set for each cache entry. Some caches only have a general TTL and will therefore ignore this setting.`).
 			Optional()).
 		Field(service.NewProcessorListField("processors").Description("The list of processors whose result will be cached.")).
 		Example(
@@ -203,6 +204,19 @@ func (proc *cachedProcessor) Process(ctx context.Context, msg *service.Message) 
 		}
 		shouldCache = shouldCache && !skip
 		collapsedBatch = append(collapsedBatch, b...)
+	}
+
+	if shouldCache && processor.IsStrict(ctx) {
+		// Under strict error handling a message that fails skips the
+		// remaining processors, so its result is incomplete. A cached copy
+		// would not carry the failure, and would be returned as a healthy
+		// message when the rejected message is delivered again.
+		for _, m := range collapsedBatch {
+			if m.GetError() != nil {
+				shouldCache = false
+				break
+			}
+		}
 	}
 
 	if !shouldCache {

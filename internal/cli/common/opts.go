@@ -14,6 +14,7 @@ import (
 
 	"github.com/redpanda-data/benthos/v4/internal/bloblang"
 	"github.com/redpanda-data/benthos/v4/internal/bundle"
+	"github.com/redpanda-data/benthos/v4/internal/component/metrics"
 	"github.com/redpanda-data/benthos/v4/internal/config"
 	"github.com/redpanda-data/benthos/v4/internal/docs"
 	"github.com/redpanda-data/benthos/v4/internal/log"
@@ -37,6 +38,21 @@ type CLIOpts struct {
 	ProductName      string
 	DocumentationURL string
 
+	// DocsAttributes returns the AsciiDoc attributes the main schema declares
+	// as set for this distribution's readers, for example env-cloud in a
+	// binary that runs in Redpanda Cloud, used when doc strings render as
+	// Markdown. Nil when the schema declares none.
+	DocsAttributes func() []string
+
+	// DocsComponentURLs maps other docs site components named in xrefs to their
+	// base URLs, for doc strings rendered as Markdown.
+	DocsComponentURLs map[string]string
+
+	// DocsHasComponent reports whether this distribution ships the component
+	// at components/<typeDir>/<name>, for doc strings rendered as Markdown.
+	// Nil means any component target missing from the schema is absent.
+	DocsHasComponent func(typeDir, name string) bool
+
 	ConfigSearchPaths []string
 
 	Environment      *bundle.Environment
@@ -48,6 +64,11 @@ type CLIOpts struct {
 	OnLoggerInit         func(l log.Modular) (log.Modular, error)
 
 	OnStreamInit StreamInitFunc
+
+	// TeeMetrics, when set, receives every metric alongside the exporter
+	// configured by the metrics section of the config, under the original
+	// metric names and before that section's mapping is applied.
+	TeeMetrics metrics.Type
 
 	CustomRunFlags     []cli.Flag
 	CustomRunExtractFn func(*cli.Context) error

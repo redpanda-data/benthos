@@ -28,12 +28,10 @@ The specified command is executed for each message processed, with the raw bytes
 
 == Metadata
 
-This input adds the following metadata fields to each message:
+This processor adds the following metadata fields to each message:
 
-`+"```text"+`
-- command_stderr - Contains the stderr output of a successful command, if any.
-- exit_code - The exit code returned by the command.
-`+"```"+`
+- `+"`command_stderr`"+` - Contains the stderr output of a successful command, if any.
+- `+"`exit_code`"+` - The exit code returned by the command.
 
 You can access these metadata fields using
 xref:configuration:interpolation.adoc#bloblang-queries[function interpolation].
@@ -48,7 +46,7 @@ If a non-zero error code is returned by the command then an error containing the
 `).
 		Fields(
 			service.NewInterpolatedStringField(cpNameField).
-				Description("The name of the command to execute.").
+				Description(`The name of the command to execute.`).
 				Examples("bash", "go", "${! @command }"),
 			service.NewBloblangField(cpArgsField).
 				Description("An optional xref:guides:bloblang/about.adoc[Bloblang mapping] that, when specified, should resolve into an array of arguments to pass to the command. Command arguments are expressed this way in order to support dynamic behavior.").

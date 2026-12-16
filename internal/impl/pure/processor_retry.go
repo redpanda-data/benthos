@@ -35,7 +35,7 @@ Executes child processors and if a resulting message is errored then, after a sp
 
 It is important to note that any mutations performed on the message during these child processors will be discarded for the next retry, and therefore it is safe to assume that each execution of the child processors will always be performed on the data as it was when it first reached the retry processor.
 
-By default the retry backoff has a specified `+"<<backoffmax_elapsed_time,`max_elapsed_time`>>"+`, if this time period is reached during retries and an error still occurs these errored messages will proceed through to the next processor after the retry (or your outputs). Normal xref:configuration:error_handling.adoc[error handling patterns] can be used on these messages.
+By default the retry backoff has a specified `+"<<backoff-max_elapsed_time,`max_elapsed_time`>>"+`, if this time period is reached during retries and an error still occurs these errored messages will proceed through to the next processor after the retry (or your outputs). Normal xref:configuration:error_handling.adoc[error handling patterns] can be used on these messages.
 
 In order to avoid permanent loops any error associated with messages as they first enter a retry processor will be cleared.
 
@@ -43,10 +43,8 @@ In order to avoid permanent loops any error associated with messages as they fir
 
 This processor adds the following metadata fields to each message:
 
-`+"```text"+`
-- retry_count - The number of retry attempts.
-- backoff_duration - The total time (in nanoseconds) elapsed while performing retries.
-`+"```"+`
+- `+"`retry_count`"+` - The number of retry attempts.
+- `+"`backoff_duration`"+` - The total time (in nanoseconds) elapsed while performing retries.
 
 [CAUTION]
 .Batching
@@ -112,7 +110,7 @@ output:
 				Description("When processing batches of messages these batches are ignored and the processors apply to each message sequentially. However, when this field is set to `true` each message will be processed in parallel. Caution should be made to ensure that batch sizes do not surpass a point where this would cause resource (CPU, memory, API limits) contention.").
 				Default(false),
 			service.NewIntField(rpFieldMaxRetries).
-				Description("The maximum number of retry attempts before the request is aborted. Setting this value to `0` will result in unbounded number of retries.").
+				Description("The maximum number of retry attempts before the request is aborted. Setting this value to `0` will result in unbounded number of retries.").Version("4.31.0").
 				Default(0),
 		)
 }

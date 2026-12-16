@@ -1,4 +1,4 @@
-// Copyright 2025 Redpanda Data, Inc.
+// Copyright 2026 Redpanda Data, Inc.
 
 package batcher
 
@@ -9,6 +9,7 @@ import (
 
 	"github.com/Jeffail/shutdown"
 
+	"github.com/redpanda-data/benthos/v4/internal/batch"
 	"github.com/redpanda-data/benthos/v4/internal/batch/policy"
 	"github.com/redpanda-data/benthos/v4/internal/component"
 	"github.com/redpanda-data/benthos/v4/internal/component/input"
@@ -93,6 +94,17 @@ func (m *Impl) loop() {
 			resolvePending(nil)
 			return
 		}
+		if m.batcher.Strict() {
+			// Under strict error handling a failed message is rejected by the
+			// output. When the batch processors have combined or removed
+			// messages that rejection could not be attributed to its source,
+			// so the whole batch is rejected here, see UnattributableFailure.
+			if err := transaction.UnattributableFailure(sendMsg, pendingTrans); err != nil {
+				m.log.Error("Batch holds failed messages that can no longer be attributed to their source, the batch has been dropped: %v\n", err)
+				resolvePending(err)
+				return
+			}
+		}
 
 		resChan := make(chan error)
 		select {
@@ -155,7 +167,28 @@ func (m *Impl) loop() {
 				return
 			}
 
-			trackedTran := transaction.NewTracked(tran.Payload, tran.Ack)
+			payload, ackFn := tran.Payload, tran.Ack
+			if m.batcher.Strict() {
+				// Under strict error handling a message that has already
+				// failed a processing step, as within the processors of a
+				// child input, cannot be recovered further on. It is rejected
+				// here, individually, rather than joining a batch: once batch
+				// processors have combined messages a rejection can no longer
+				// be attributed to the transactions it came from.
+				if rejection := batch.RejectFailedMessages(payload); rejection != nil {
+					m.log.Warn("%s", rejection.LogMessage("ahead of input batching"))
+					if len(rejection.Forward) == 0 {
+						_ = rejection.Ack(closeNowCtx, tran.Ack, nil)
+						continue
+					}
+					payload = rejection.Forward
+					ackFn = func(ctx context.Context, werr error) error {
+						return rejection.Ack(ctx, tran.Ack, werr)
+					}
+				}
+			}
+
+			trackedTran := transaction.NewTracked(payload, ackFn)
 			_ = trackedTran.Message().Iter(func(i int, p *message.Part) error {
 				if m.batcher.Add(p) {
 					flushBatch = true

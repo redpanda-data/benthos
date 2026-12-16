@@ -1,10 +1,11 @@
-// Copyright 2025 Redpanda Data, Inc.
+// Copyright 2026 Redpanda Data, Inc.
 
 package transaction
 
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/redpanda-data/benthos/v4/internal/batch"
 	"github.com/redpanda-data/benthos/v4/internal/message"
@@ -52,6 +53,9 @@ func (t *Tracked) getResFromGroup(walkable *batch.Error) error {
 		remainingIndexes[i] = struct{}{}
 	}
 
+	// The whole of the errored batch is walked, as a message of this
+	// transaction can be behind several of its messages when a processor has
+	// expanded it, and any one of those may have failed.
 	var res error
 	walkable.WalkPartsBySource(t.group, t.msg, func(index int, p *message.Part, err error) bool {
 		if err != nil {
@@ -59,7 +63,7 @@ func (t *Tracked) getResFromGroup(walkable *batch.Error) error {
 			return false
 		}
 		delete(remainingIndexes, index)
-		return len(remainingIndexes) != 0
+		return true
 	})
 	if res != nil {
 		return res
@@ -84,4 +88,55 @@ func (t *Tracked) resFromError(err error) error {
 // Ack provides a response to the upstream service from an error.
 func (t *Tracked) Ack(ctx context.Context, err error) error {
 	return t.ackFn(ctx, t.resFromError(err))
+}
+
+// UnattributableFailure inspects a batch that was formed from the messages of
+// the given transactions, for use under strict error handling where a message
+// that has failed a processing step is rejected rather than written.
+//
+// A non-nil error is returned when the batch holds a failed message and one or
+// more of the transactions can no longer be traced to the messages of the
+// batch, as is the case once batch processors have combined or removed
+// messages. A rejection of the failed message further downstream could not
+// then be attributed to the transactions it applies to: those that cannot be
+// traced would be treated as failed after their messages had been written,
+// and be written again each time they are delivered. The batch is instead to
+// be dropped and every transaction rejected with the error.
+//
+// When every transaction can still be traced the rejection can be attributed
+// precisely, and nil is returned.
+func UnattributableFailure(b message.Batch, pending []*Tracked) error {
+	var sampleErr error
+	failed := 0
+	for _, p := range b {
+		if err := p.ErrorGet(); err != nil {
+			if sampleErr == nil {
+				sampleErr = err
+			}
+			failed++
+		}
+	}
+	if failed == 0 {
+		return nil
+	}
+	// Record, in a single pass over the batch, which messages of each
+	// transaction it can be traced to.
+	seen := make(map[*message.SortGroup][]bool, len(pending))
+	remaining := 0
+	for _, t := range pending {
+		seen[t.group] = make([]bool, t.msg.Len())
+		remaining += t.msg.Len()
+	}
+	for _, p := range b {
+		message.WalkSortGroups(p, func(g *message.SortGroup, index int) {
+			if s, ok := seen[g]; ok && index >= 0 && index < len(s) && !s[index] {
+				s[index] = true
+				remaining--
+			}
+		})
+	}
+	if remaining > 0 {
+		return fmt.Errorf("rejected a batch in which %v message(s) failed a processing step and the remaining messages can no longer be attributed to their source: %w", failed, sampleErr)
+	}
+	return nil
 }

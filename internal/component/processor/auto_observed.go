@@ -1,4 +1,4 @@
-// Copyright 2025 Redpanda Data, Inc.
+// Copyright 2026 Redpanda Data, Inc.
 
 package processor
 
@@ -6,6 +6,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/redpanda-data/benthos/v4/internal/batch"
 	"github.com/redpanda-data/benthos/v4/internal/bloblang/query"
 	"github.com/redpanda-data/benthos/v4/internal/component"
 	"github.com/redpanda-data/benthos/v4/internal/component/metrics"
@@ -110,7 +111,7 @@ func (a *v2ToV1Processor) ProcessBatch(ctx context.Context, msg message.Batch) (
 		// Restore original context to output parts so they don't inherit this
 		// processor's span.
 		for j, p := range nextParts {
-			nextParts[j] = message.WithContext(origCtx, p)
+			nextParts[j] = message.WithContext(restoredContext(origCtx, message.GetContext(p), len(nextParts) > 1), p)
 		}
 		if len(nextParts) > 0 {
 			newParts = append(newParts, nextParts...)
@@ -238,15 +239,23 @@ func (a *v2BatchedToV1Processor) ProcessBatch(ctx context.Context, msg message.B
 	a.mReceived.Incr(int64(msg.Len()))
 	a.mBatchReceived.Incr(1)
 
-	// Save original contexts before adding spans
-	origCtxs := make([]context.Context, msg.Len())
-	_ = msg.Iter(func(i int, p *message.Part) error {
-		origCtxs[i] = message.GetContext(p)
-		return nil
-	})
-
+	// Each message is given a context that carries a span for this processor
+	// and remembers the context the message arrived with, so that the latter
+	// can be restored to whichever messages the processor derives from it.
 	tStarted := time.Now()
-	msg, spans := tracing.WithChildSpans(a.mgr.Tracer(), a.typeStr, msg)
+	spans := make([]*tracing.Span, msg.Len())
+	sources := make([]sourceContext, msg.Len())
+	tracedMsg := make(message.Batch, msg.Len())
+	for i, p := range msg {
+		if p == nil {
+			// An empty slot is given to the processor as an empty message.
+			p = message.NewPart(nil)
+		}
+		spans[i] = tracing.ChildSpan(a.mgr.Tracer(), a.typeStr, p)
+		sources[i] = sourceContext{Context: spans[i].Context(), original: message.GetContext(p), first: &sources[0]}
+		tracedMsg[i] = message.WithContext(&sources[i], p)
+	}
+	msg = tracedMsg
 
 	outputBatches, err := a.p.ProcessBatch(&BatchProcContext{
 		ctx:    ctx,
@@ -277,27 +286,182 @@ func (a *v2BatchedToV1Processor) ProcessBatch(ctx context.Context, msg message.B
 		return nil, nil
 	}
 
-	// Restore original contexts to all output parts so they don't inherit this
-	// processor's span
-	if len(origCtxs) > 0 {
-		for batchIdx := range outputBatches {
-			for partIdx, p := range outputBatches[batchIdx] {
-				// If there are more output parts than input parts, use the context
-				// from the first input part
-				ctxIdx := partIdx
-				if ctxIdx >= len(origCtxs) {
-					ctxIdx = 0
-				}
-				outputBatches[batchIdx][partIdx] = message.WithContext(origCtxs[ctxIdx], p)
-			}
-		}
-	}
+	restoreSourceContexts(sources, outputBatches)
 
 	for _, m := range outputBatches {
 		a.mSent.Incr(int64(m.Len()))
 	}
 	a.mBatchSent.Incr(int64(len(outputBatches)))
 	return outputBatches, nil
+}
+
+// sourceContext is the context given to a message for the duration of a
+// batched processor. It wraps the context that carries the span of the
+// processor, and records the context the message arrived with.
+type sourceContext struct {
+	context.Context
+	original context.Context
+	// first is the first entry of the slice this entry belongs to, which
+	// identifies the processor invocation that created it.
+	first *sourceContext
+	// returned is the number of messages the processor returned that were
+	// derived from this one, and adopted is the number it returned that have
+	// no source of their own and were given this one.
+	returned int
+	adopted  int
+}
+
+type sourceContextKey struct{}
+
+func (c *sourceContext) Value(key any) any {
+	if _, ok := key.(sourceContextKey); ok {
+		return c
+	}
+	return c.Context.Value(key)
+}
+
+// restoredContext returns the context a message is given once a processor has
+// returned it: the context its source arrived with, so that later components
+// do not inherit the span of the processor.
+//
+// The number of messages that were combined into the message is the one value
+// carried over from the context the processor returned, as it is set by
+// processors and read by outputs. A message that is one of several made from
+// a single source no longer stands for the messages that were combined into
+// that source.
+func restoredContext(original, returned context.Context, expanded bool) context.Context {
+	had := batch.CtxCollapsedCount(original)
+	// A context that records no count, as that of a newly made message, says
+	// nothing about how many messages its source stood for.
+	has := had
+	if returned != nil {
+		if v, ok := batch.CtxCollapsedCountIfSet(returned); ok {
+			has = v
+		}
+	}
+	if expanded && has == had {
+		has = 1
+	}
+	if has == had {
+		return original
+	}
+	return batch.CtxWithCollapsedCount(original, has-had+1)
+}
+
+// restoreSourceContexts removes the span of a batched processor from the
+// messages it returned, by giving each one back the context of the message it
+// was derived from, wherever it now sits in the batches. That keeps what the
+// context carries (such as the means of attributing a failure to a source
+// message) with the right message when the processor has removed, reordered
+// or regrouped messages.
+//
+// A message with nothing to identify its source, which includes one held back
+// from an earlier invocation, takes the context at its own position, counted
+// across the batches returned, provided no other message was derived from the
+// message that was there. Otherwise it takes the context of the first message,
+// so that it remains attributable to the batch.
+//
+// Batches are copied when there is more than one, as they can share messages.
+func restoreSourceContexts(sources []sourceContext, batches []message.Batch) {
+	if len(sources) == 0 {
+		return
+	}
+
+	// sourceOf returns the entry of this invocation that a message was derived
+	// from.
+	sourceOf := func(ctx context.Context) *sourceContext {
+		if ctx == nil {
+			return nil
+		}
+		src, ok := ctx.(*sourceContext)
+		if !ok {
+			src, _ = ctx.Value(sourceContextKey{}).(*sourceContext)
+		}
+		if src == nil || src.first != &sources[0] {
+			return nil
+		}
+		return src
+	}
+
+	// Count how many messages each source is behind, and the messages that
+	// have no source.
+	unlinked := 0
+	for _, b := range batches {
+		for _, p := range b {
+			if p == nil {
+				continue
+			}
+			if src := sourceOf(message.GetContext(p)); src != nil {
+				src.returned++
+			} else {
+				unlinked++
+			}
+		}
+	}
+
+	var fallback *sourceContext
+	for i := range sources {
+		if sources[i].original != nil {
+			fallback = &sources[i]
+			break
+		}
+	}
+
+	// adopter returns the source that a message with none is given.
+	adopter := func(position int) *sourceContext {
+		if position < len(sources) && sources[position].original != nil && sources[position].returned == 0 {
+			return &sources[position]
+		}
+		return fallback
+	}
+	if unlinked > 0 {
+		position := 0
+		for _, b := range batches {
+			for _, p := range b {
+				position++
+				if p == nil || sourceOf(message.GetContext(p)) != nil {
+					continue
+				}
+				if src := adopter(position - 1); src != nil {
+					src.adopted++
+				}
+			}
+		}
+	}
+
+	position := 0
+	for n, b := range batches {
+		restored := b
+		if len(batches) > 1 {
+			restored = make(message.Batch, len(b))
+		}
+		for i, p := range b {
+			position++
+			if p == nil {
+				continue
+			}
+			ctx := message.GetContext(p)
+			src := sourceOf(ctx)
+			if src != nil && src.returned == 1 && ctx == context.Context(src) {
+				// The common case: nothing to carry over.
+				restored[i] = message.WithContext(src.original, p)
+				continue
+			}
+			// A message given a source does not make the one derived from
+			// that source count as expanded.
+			var expanded bool
+			if src != nil {
+				expanded = src.returned > 1
+			} else if src = adopter(position - 1); src != nil {
+				expanded = src.returned+src.adopted > 1
+			} else {
+				restored[i] = p
+				continue
+			}
+			restored[i] = message.WithContext(restoredContext(src.original, ctx, expanded), p)
+		}
+		batches[n] = restored
+	}
 }
 
 func (a *v2BatchedToV1Processor) Close(ctx context.Context) error {

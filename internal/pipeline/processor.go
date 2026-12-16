@@ -1,9 +1,10 @@
-// Copyright 2025 Redpanda Data, Inc.
+// Copyright 2026 Redpanda Data, Inc.
 
 package pipeline
 
 import (
 	"context"
+	"errors"
 	"sync"
 
 	"github.com/Jeffail/shutdown"
@@ -119,14 +120,64 @@ func (p *Processor) loop() {
 					if batchErr == nil {
 						batchErr = batch.NewError(sortBatch, err)
 					}
+
+					// An error that identifies which messages of the batch
+					// failed is applied to those messages alone. A message that
+					// it does not account for is treated as failed.
+					//
+					// A source message can be behind several messages of the
+					// batch when a processor has expanded it, so it is only
+					// accounted for when the error covers each of them.
+					var accounted map[int]int
+					var partialErr *batch.Error
+					if errors.As(err, &partialErr) && partialErr.IndexedErrors() > 0 {
+						accounted = map[int]int{}
+						attributed := false
+						partialErr.WalkPartsBySource(sorter, sortBatch, func(i int, _ *message.Part, perr error) bool {
+							accounted[i]++
+							if perr != nil {
+								attributed = true
+								batchErr.Failed(i, perr)
+							}
+							return true
+						})
+						if !attributed {
+							// None of the failures could be traced to a
+							// message of this batch, so every message of it
+							// is treated as failed.
+							accounted = nil
+						}
+					}
+
+					expanded := map[int]int{}
 					for _, m := range tmpBatch {
 						if bIndex := sorter.GetIndex(m); bIndex >= 0 {
-							batchErr.Failed(bIndex, err)
+							expanded[bIndex]++
 						} else {
 							// We are unable to link this message with an origin
 							// and therefore we must provide a general
-							// batch-wide error instead.
+							// batch-wide error instead. An error that
+							// identifies individual messages is reduced to its
+							// cause, as it would otherwise limit the failure to
+							// the messages it names.
 							generalErr = err
+							if partialErr != nil {
+								generalErr = errors.Unwrap(partialErr)
+							}
+						}
+					}
+					// A message that is not accounted for is failed with the
+					// cause of the error, as the error itself would limit the
+					// failure to the messages it names.
+					cause := err
+					if partialErr != nil {
+						if c := errors.Unwrap(partialErr); c != nil {
+							cause = c
+						}
+					}
+					for bIndex, n := range expanded {
+						if accounted[bIndex] < n {
+							batchErr.Failed(bIndex, cause)
 						}
 					}
 				}

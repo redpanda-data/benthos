@@ -143,6 +143,27 @@ func CLIOptSetDocumentationURL(n string) CLIOptFunc {
 	}
 }
 
+// CLIOptSetDocsComponentURLs maps the docs site components that doc strings
+// link to with component-qualified xrefs, such as xref:streaming:x.adoc[], to
+// their base URLs, for doc strings rendered as Markdown.
+func CLIOptSetDocsComponentURLs(urls map[string]string) CLIOptFunc {
+	return func(c *CLIOptBuilder) {
+		c.opts.DocsComponentURLs = urls
+	}
+}
+
+// CLIOptSetDocsHasComponent sets the rule for whether this distribution
+// ships the Connect component at components/<typeDir>/<name>, for doc
+// strings rendered as Markdown. An xref to a component it does not ship
+// renders as text. Without it, any component target missing from the schema
+// counts as absent, which also unlinks docs pages under components/ that are
+// not components, such as a migration guide.
+func CLIOptSetDocsHasComponent(fn func(typeDir, name string) bool) CLIOptFunc {
+	return func(c *CLIOptBuilder) {
+		c.opts.DocsHasComponent = fn
+	}
+}
+
 // CLIOptSetShowRunCommand determines whether a `run` subcommand should appear
 // in CLI help and autocomplete.
 //
@@ -187,6 +208,9 @@ func CLIOptSetMainSchemaFrom(fn func() *ConfigSchema) CLIOptFunc {
 	return func(c *CLIOptBuilder) {
 		c.opts.MainConfigSpecCtor = func() docs.FieldSpecs {
 			return fn().fields
+		}
+		c.opts.DocsAttributes = func() []string {
+			return fn().DocsAttributes()
 		}
 	}
 }
@@ -255,4 +279,25 @@ func CLIOptCustomRunFlags(flags []ucli.Flag, fn func(*ucli.Context) error) CLIOp
 // assignments, and returns a map of keys to values of those assignments.
 func ParseEnvFile(contents []byte) (map[string]string, error) {
 	return parser.ParseDotEnvFile(contents)
+}
+
+// CLIOptAddTeeMetrics adds a metrics exporter that receives every metric
+// alongside the exporter configured by the `metrics` section of a config.
+// Metrics reach the tee under their original names and with the same static
+// labels the configured exporter receives (`label` and `path`, plus `stream`
+// in streams mode), but before that section's `mapping` is applied, so a
+// mapping that drops or renames a metric for the configured exporter does not
+// affect the tee. Calling this more than once replaces the previous tee, and
+// an untyped nil removes it.
+//
+// The caller owns the exporter's lifecycle: its Close method is never called
+// by the CLI, which may create and tear down metrics more than once in a run.
+func CLIOptAddTeeMetrics(m MetricsExporter) CLIOptFunc {
+	return func(c *CLIOptBuilder) {
+		if m == nil {
+			c.opts.TeeMetrics = nil
+			return
+		}
+		c.opts.TeeMetrics = newAirGapMetrics(m)
+	}
 }

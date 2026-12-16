@@ -1,4 +1,4 @@
-// Copyright 2025 Redpanda Data, Inc.
+// Copyright 2026 Redpanda Data, Inc.
 
 package tracing
 
@@ -54,17 +54,20 @@ func GetTraceID(p *message.Part) string {
 // and returns a new message with that span embedded. The original message is
 // unchanged.
 func WithChildSpan(prov trace.TracerProvider, operationName string, part *message.Part) (*message.Part, *Span) {
-	span := GetActiveSpan(part)
-	if span == nil {
-		ctx, t := prov.Tracer(name).Start(part.GetContext(), operationName)
-		span = OtelSpan(ctx, t)
-		part = part.WithContext(ctx)
-	} else {
-		ctx, t := prov.Tracer(name).Start(span.ctx, operationName)
-		span = OtelSpan(ctx, t)
-		part = part.WithContext(ctx)
+	span := ChildSpan(prov, operationName, part)
+	return part.WithContext(span.ctx), span
+}
+
+// ChildSpan takes a message, extracts a span and creates a new child span. The
+// message is unchanged: the context that carries the new span is returned by
+// the Context method of the span, for the caller to embed.
+func ChildSpan(prov trace.TracerProvider, operationName string, part *message.Part) *Span {
+	parentCtx := part.GetContext()
+	if span := GetActiveSpan(part); span != nil {
+		parentCtx = span.ctx
 	}
-	return part, span
+	ctx, t := prov.Tracer(name).Start(parentCtx, operationName)
+	return OtelSpan(ctx, t)
 }
 
 // WithChildSpans takes a message, extracts spans per message part, creates new

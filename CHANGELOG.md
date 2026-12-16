@@ -9,9 +9,113 @@ All notable changes to this project will be documented in this file.
 
 - Streams API: `POST`/`PUT /streams/{id}` and `POST /resources/{type}/{id}` now accept the config wrapped in an optional envelope of the form `{"env": {...}, "template": "<config>"}` (JSON or YAML). Values in `env` override environment variables referenced by the config for that request only, taking precedence over a same-named OS environment variable. Because the config travels as a string it is never parsed or re-serialised before substitution, so a template that is only valid YAML once substitution has run — such as the `${VAR: default}` form — works with overrides too. A body that is not an envelope is treated as the config itself, exactly as before. Note that a variable overridden to an empty string is treated as unset by the `${VAR:default}` form and will use its default. `PATCH /streams/{id}` also accepts the envelope and applies its `template` as the patch document, but since a patch performs no environment variable substitution it rejects a non-empty `env` with a 400 rather than ignoring it. (@g-hurst)
 
+## 4.86.0 - 2026-12-07
+
+### Added
+
+- Go API: The `public/utils/ordering` package lets an input that holds messages back to preserve their order learn, before a message is acknowledged, that the messages behind it no longer need to be held back. (@Jeffail)
+
+### Changed
+
+- The batch policy of an output with a `max_in_flight` of `1` now settles the ordering of a message when it joins a batch, see the `public/utils/ordering` package. Inputs that use the package are then no longer limited to one of their own batches per flush. For those inputs a batch that fails is written again behind the batches released since, and ordering is not kept when messages are brokered across more than one output. Outputs with a higher `max_in_flight` behave as before. (@Jeffail)
+
+### Fixed
+
+- A message returned by a processor that removes, reorders or regroups the messages of a batch (a `mapping` that deletes, `split`, `group_by`, `group_by_value`, `select_parts`) was given the context of whichever message had been at its position in the batch. A later failure was then attributed to the wrong source message: that message was delivered again, and the one that failed was acknowledged without being written. A message now keeps the context of the message it was derived from. (@Jeffail)
+- The count of messages that an `archive` was made from is no longer discarded, which outputs use for the `output_sent` metric. (@Jeffail)
+- With `error_handling.strict` enabled, whether a failed message skipped the remaining processors was decided from the first message of its batch, so a failed message elsewhere in the batch could be combined, rewritten or dropped and then acknowledged, and a failed first message caused the messages behind it to be written unprocessed. This is now decided for each message, and a processor that acts across a batch is given only the messages that have not failed. (@Jeffail)
+- With `error_handling.strict` enabled, the processors of a `batching` policy now skip a message that has failed, and a message that has already failed is rejected before it joins the batch of an input or output. A batch is rejected whole when a message fails within `batching` processors that also combine or remove messages. (@Jeffail)
+- With `error_handling.strict` enabled, a `while` processor makes its `check` against the messages that have not failed, and a `branch` processor reports an alignment error when its child processors move a failed message. (@Jeffail)
+- The `try_catch` processor no longer runs its `catch` processors on messages that did not fail when a processor within it expands a message into several. (@Jeffail)
+- When pipeline processors return more than one batch, an output error that identifies the messages that failed is now applied to those messages alone rather than to every message that shared a batch with them. (@Jeffail)
+- An input with a `batching` policy no longer acknowledges a message that a processor expanded into several when one of those other than the first is rejected. (@Jeffail)
+- With `error_handling.strict` enabled, the `cached` processor no longer stores the result of a message that failed. (@Jeffail)
+- Go API: `ExecuteProcessors` now applies strict error handling when it is given the context of a stream that has it enabled, which also covers the child processors of the `cached` processor. (@Jeffail)
+- A value substituted for `${NAME}` in a config that holds a carriage return, next line (U+0085), line separator (U+2028) or paragraph separator (U+2029) no longer ends the line it is on, which let the rest of the value be read as config. These are now escaped as a line feed already was, and a carriage return at the end of a value is removed. A value that is not valid UTF-8 is now an error. (@Jeffail)
+- The `memory` cache no longer rejects an `add` of a key whose TTL has expired. A `dedupe` processor that saw a key again and again could drop it forever; a key now passes again once its TTL ends. (@squiidz)
+
+## 4.85.0 - 2026-11-17
+
+### Added
+
+- Go API: `Resources.RegisterEndpoint` registers a custom endpoint on the service-wide HTTP server. (@Jeffail)
+- Go API: `CLIOptAddTeeMetrics` feeds every metric, under its original name and before the `metrics` mapping, to an additional `MetricsExporter` alongside the configured one. (@Jeffail)
+- CLI: Each `--help-autocomplete` entry now has a `flags` array that lists the command's own flags with their type, shorthand, description, default, and whether they are required, in the shape `rpk --print-tree` uses. Hidden flags are left out. Each entry also has a `use` field, the command's name followed by its `ArgsUsage`, so rpk can show the command's positional arguments in its usage line. (@JakeSCahill)
+
+### Fixed
+
+- Go API: `EnvironmentSchema.Minimise` and the `json-full-scrubbed` list format no longer blank the field, option and Bloblang parameter descriptions of later schemas built from the same environment. (@JakeSCahill)
+- Go API: `redact.Error` no longer removes a password named with `Conns` from within other text, such as a host name, where the text around the marker could reveal the password. (@Jeffail)
+- The username of an http(s), websocket or NATS URL without a password, such as `https://<token>@github.com/org/repo` or `nats://<token>@host:4222`, is now redacted from errors, logs and spans, as it is usually a token. (@Jeffail)
+- Inputs that retry nacked messages no longer hang on shutdown when the stop arrives during a retry backoff. (@squiidz)
+- Gzip data written by the `compress` processor, the `compress` Bloblang method and the `http_server` input's compressed responses no longer carries a bogus modification time in the gzip header. The MTIME field is now zero, which RFC 1952 defines as "not set". (@Jeffail)
+
+## 4.84.0 - 2026-10-22
+
+### Added
+
+- CLI: `list --format json-full --docs-format markdown` renders every doc string as Markdown, with xrefs and anchors resolved to absolute docs links, links to components the distribution lacks reduced to text, and `env-cloud` conditionals resolved for the distribution. The output's new `docs_format` field says which format the doc strings are in. The default stays `asciidoc`. (@JakeSCahill)
+- Go API: `ConfigSchema.SetDocsAttributes` declares the AsciiDoc attributes set for a distribution's readers (`DocsAttributeCloud` for Redpanda Cloud), `ConfigSchema.MarshalJSONV0Markdown` renders the schema with Markdown doc strings, `LintDocsConditionals` checks a doc string's conditionals, `CLIOptSetDocsComponentURLs` maps other docs site components for link resolution, and `CLIOptSetDocsHasComponent` and `DocsMarkdownOptions.HasComponent` say which component links a distribution keeps. `ConfigSpec.Description` documents how doc strings are published and how to write a Cloud conditional. (@JakeSCahill)
+
+### Fixed
+
+- Go API: The `lint` and `test` subcommands now accept the custom flags set with `CLIOptCustomRunFlags` after the subcommand name, as `run` and `streams` already do. (@Leward)
+
+## 4.83.0 - 2026-10-15
+
+### Added
+
+- Go API: New `public/utils/redact` package for removing credentials from connection strings and errors. (@Jeffail)
+
+### Fixed
+
+- Credentials in URLs are no longer included in errors, logs, spans or request dumps, which also hide credential headers such as `Authorization`. This covers the HTTP components, `websocket`, the `parse_url` method, URL config fields and the `studio` CLI. (@Jeffail)
+- HTTP components: A retry whose request fails to be created is now backed off instead of spinning. (@Jeffail)
+
+## 4.82.0 - 2026-10-09
+
+### Added
+
+- Go API: New `NewOAuth2Field`, `NewRetryBackOffFields` and `NewMaxRetriesField` functions in the `service` package define the `oauth2` object and the `max_retries` and `backoff` retry fields that components in this module use, so plugins can reuse them instead of defining their own copies. (@JakeSCahill)
+
+### Changed
+
+- The `cache` output now defaults `key` to `${!timestamp_unix_nano()}-${!uuid_v4()}` instead of using the impure `count` function, so the default works in builds that only allow pure Bloblang, such as Redpanda Cloud. Keys stay unique per message. Examples that used `count` or `env` now use pure alternatives, and the `json_schema` method describes loading a schema with `file` instead of showing it in an example. (@JakeSCahill)
+
+## 4.81.0 - 2026-09-18
+
+### Changed
+
+- Streams mode: The HTTP endpoints for creating, updating and removing streams (`POST /streams/{id}`, `GET /streams`, `/streams/{id}/stats` and `/resources/{type}/{id}`) are no longer registered by default and are enabled with the new `--bind-http` flag. The service-wide HTTP server still binds as configured, so `/ping`, `/stats`, `/metrics` and endpoints registered by `http_server` components are unaffected. The `--no-api` flag is deprecated and now only prints a warning. (@squiidz)
+- Inputs and outputs `dynamic`: Added a `bind_http` field (default `false`) that gates registration of the runtime REST endpoints (`/inputs`, `/inputs/{id}`, `/outputs`, `/outputs/{id}` and so on). Existing configurations that manage components over HTTP must set `bind_http: true`. (@squiidz)
+
+## 4.80.0 - 2026-09-10
+
+### Changed
+
+- Input/Output `websocket`: A config that sets `tls.enabled: true` against a `ws://` URL is now rejected at startup. Previously the TLS settings were silently ignored, the connection was plaintext, and any configured `basic_auth`, `jwt` or `oauth` credentials were sent in the clear. Use a `wss://` URL to connect with TLS. (@Leward)
+
+### Fixed
+
+- All inputs: When a connection is lost immediately after being established, the input now waits a fixed 100ms before reconnecting. 
+  This prevents rapid reconnect loops against sources that repeatedly drop connections. 
+  Note that inputs using the dropped connection signal to advance to the next source (e.g. `subprocess` with `restart_on_exit`) now include this 100ms delay. (@Leward)
+- Input `csv`: Reading a sequence of files now advances between them internally, so moving to the next file no longer incurs the reconnect delay that applies to a lost connection. (@Leward)
+- Input `csv`: File handles are now closed explicitly once a file is fully read, instead of relying on the garbage
+  collector to close them. (@Leward)
+
+## 4.79.0 - 2026-09-03
+
 ### Changed
 
 - Input `websocket`: The default value of `max_message_size` has changed from `0` (unlimited) to `33554432` (32 MiB). An unlimited read allows the websocket server to make the process allocate an unbounded amount of memory with a single streamed message. Pipelines that receive larger messages must now set `max_message_size` explicitly; a value of `0` restores the previous unlimited behaviour. (@Leward)
+
+### Fixed
+
+- Input/Output `websocket`: Connection attempts (dial and upgrade handshake) and input reads now honor context
+  cancellation, preventing graceful shutdown from hanging on unresponsive servers or idle connections. (@Leward)
+- Output `websocket`: A failed write now closes the connection instead of leaking it before the reconnect. (@Leward)
+- Streams mode: Deleting a stream (via `DELETE /streams/{id}`, or the delete performed by a stream update) now purges the stream's metric series (labeled `stream="<id>"`) from metrics exporters that support series deletion, instead of leaving them registered with frozen values until the process restarts. The `json_api` exporter supports this, and plugin metrics exporters opt in by implementing the new optional `service.MetricsExporterSeriesDeleter` interface. Note that the purge matches on the `stream` label, so a `metrics.mapping` that renames or drops that label prevents the affected series from being purged. (@squiidz)
 
 ## 4.78.0 - 2026-08-20
 

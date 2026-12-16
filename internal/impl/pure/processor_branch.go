@@ -1,4 +1,4 @@
-// Copyright 2025 Redpanda Data, Inc.
+// Copyright 2026 Redpanda Data, Inc.
 
 package pure
 
@@ -393,6 +393,16 @@ func (b *Branch) createResult(ctx context.Context, parts []*message.Part, refere
 	var procResults []message.Batch
 	var err error
 	if len(parts) > 0 {
+		// Under strict error handling a message that fails skips the
+		// remaining child processors and is set aside from the batch they are
+		// given. It keeps its position unless a child processor changes the
+		// number of messages, so the messages are tagged in order to detect a
+		// failed message that has moved.
+		var sortGroup *message.SortGroup
+		if processor.IsStrict(ctx) {
+			sortGroup, parts = message.NewSortGroup(parts)
+		}
+
 		var res error
 		if procResults, res = processor.ExecuteAll(ctx, b.children, parts); res != nil {
 			err = fmt.Errorf("child processors failed: %v", res)
@@ -404,6 +414,14 @@ func (b *Branch) createResult(ctx context.Context, parts []*message.Part, refere
 			b.mError.Incr(1)
 			b.log.Error("Child processors failed: %v\n", err)
 			return nil, mapErrs, err
+		}
+
+		if sortGroup != nil {
+			if err = checkFailedBranchPositions(sortGroup, procResults); err != nil {
+				b.mError.Incr(1)
+				b.log.Error("Failed to align branch result: %v. Avoid using filters or archive/unarchive processors within your branch, or anything that increases or reduces the number of messages. These processors should instead be applied before or after the branch processor.\n", err)
+				return nil, mapErrs, err
+			}
 		}
 	}
 
@@ -466,6 +484,29 @@ func (b *Branch) overlayResult(payload message.Batch, results []*message.Part) (
 	b.mBatchSent.Incr(1)
 	b.mSent.Incr(int64(payload.Len()))
 	return failed, nil
+}
+
+// checkFailedBranchPositions returns an error when a message that failed
+// within the child processors of a branch is no longer at the position it had
+// when it was given to them. Results are mapped back onto the origin messages
+// by position, so a failed message that has moved would cause results to be
+// mapped onto the wrong messages.
+func checkFailedBranchPositions(sortGroup *message.SortGroup, result []message.Batch) error {
+	position := 0
+	for _, m := range result {
+		for _, p := range m {
+			if p.ErrorGet() != nil {
+				if origin := sortGroup.GetIndex(p); origin >= 0 && origin != position {
+					return fmt.Errorf(
+						"a message that failed within the branch processors moved from index %v to index %v of the batch",
+						origin, position,
+					)
+				}
+			}
+			position++
+		}
+	}
+	return nil
 }
 
 func alignBranchResult(length int, skipped, failed []int, result []message.Batch) ([]*message.Part, error) {

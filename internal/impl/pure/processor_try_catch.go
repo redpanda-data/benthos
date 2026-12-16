@@ -37,7 +37,7 @@ Any message that failed is then routed to the `+"`catch`"+` processors. Before t
 - `+"`label`"+`: the label of the component that failed (when set).
 - `+"`path`"+`: the dot-path of the component that failed (when known).
 
-So a recovery mapping reads the failure with, for example, `+"`@error.what`"+` (equivalent to `+"`meta(\"error\").what`"+`). Because the flag is cleared, the `+"`catch`"+` processors run under the normal error semantics — including strict — so a _new_ failure raised while recovering is treated as a fresh error and is not silently tolerated.
+So a recovery mapping reads the failure with, for example, `+"`@error.what`"+` (equivalent to `+"`meta(\"error\").what`"+`). Because the flag is cleared, the `+"`catch`"+` processors run under the normal error semantics, including strict mode, so a _new_ failure raised while recovering is treated as a fresh error and is not silently tolerated.
 
 Note that because the failure flag is cleared before the `+"`catch`"+` processors run, the xref:guides:bloblang/functions.adoc#error[`+"`error`"+`] and `+"`error_source_*`"+` functions do not report the original failure within the `+"`catch`"+` block; use the metadata object instead. An empty or omitted `+"`catch`"+` simply records the error in metadata and clears the flag (the failure is swallowed).
 
@@ -54,12 +54,12 @@ pipeline:
 
 In the example above, if either `+"`foo` or `bar`"+` fails for a message then the `+"`mutation`"+` is applied to that message, replacing its contents with a description of the error (read from the metadata object), and the message continues downstream without a failure flag.
 
-More information about error handling can be found in xref:configuration:error_handling.adoc[].`).
+More information about error handling can be found in xref:configuration:error_handling.adoc[Error handling].`).Version("4.98.0").
 		Field(service.NewProcessorListField(tcFieldProcessors).
 			Description("A list of processors to execute on each message. If a processor fails for a given message the remaining processors in this list are skipped for that message, and the message is routed to the `catch` processors.").
 			Default([]any{})).
 		Field(service.NewProcessorListField(tcFieldCatch).
-			Description("A list of processors to execute on each message that failed one of the `processors` above. The message is no longer flagged as failed when these run; the error is available as an object in the metadata field named by `error_metadata` (e.g. `@error.what`). When omitted or empty the error is recorded in metadata and the flag is cleared (the failure is swallowed).").
+			Description("A list of processors to execute on each message that failed one of the `processors` above. The message is no longer flagged as failed when these run; the error is available as an object in the metadata field named by `error_metadata` (for example, `@error.what`). When omitted or empty the error is recorded in metadata and the flag is cleared (the failure is swallowed).").
 			Default([]any{})).
 		Field(service.NewStringField(tcFieldErrorMeta).
 			Description("The metadata key under which the caught error is stored, as an object with a `what` field (the error message) plus `name`, `label` and `path` fields describing the component that failed, before the `catch` processors are executed.").
@@ -134,9 +134,11 @@ func (p *tryCatchProc) ProcessBatch(ctx *processor.BatchProcContext, msg message
 	})
 
 	// Execute the primary processors with "try" semantics: once a message fails
-	// a step the remaining steps are skipped for that message.
+	// a step the remaining steps are skipped for that message. This is decided
+	// for each message individually, as a processor is able to expand a message
+	// into a batch of several.
 	var err error
-	if resultMsgs, err = processor.ExecuteTryAll(ctx.Context(), p.processors, resultMsgs...); err != nil {
+	if resultMsgs, err = processor.ExecuteAllSkippingFailed(ctx.Context(), p.processors, resultMsgs...); err != nil {
 		return nil, err
 	}
 
@@ -145,32 +147,41 @@ func (p *tryCatchProc) ProcessBatch(ctx *processor.BatchProcContext, msg message
 	// Because the message is no longer flagged, the catch processors execute
 	// under the ambient (including strict) error semantics: a new failure raised
 	// during recovery is treated as a fresh error rather than being tolerated.
+	//
+	// Messages that did not fail are not given to the catch processors, even
+	// when they share a batch with a message that did.
 	var nextResultMsgs []message.Batch
 	for _, m := range resultMsgs {
 		if len(m) == 0 {
 			continue
 		}
-		// Matches the try/catch convention of treating the first message of a
-		// resulting batch as representative of its failure state.
-		if m.Get(0).ErrorGet() == nil {
-			nextResultMsgs = append(nextResultMsgs, m)
-			continue
-		}
 
-		_ = m.Iter(func(_ int, part *message.Part) error {
-			if e := part.ErrorGet(); e != nil {
-				part.MetaSetMut(p.errorMeta, errorToObject(e))
-				part.ErrorSet(nil)
+		anyFailed := false
+		for _, part := range m {
+			if partHasFailed(part) {
+				anyFailed = true
+				break
 			}
-			return nil
-		})
-
-		if len(p.catch) == 0 {
+		}
+		if !anyFailed {
 			nextResultMsgs = append(nextResultMsgs, m)
 			continue
 		}
 
-		caughtMsgs, cerr := processor.ExecuteAll(ctx.Context(), p.catch, m)
+		caughtMsgs, cerr := processor.ExecuteOnParts(m, partHasFailed, func(failed message.Batch) ([]message.Batch, error) {
+			for _, part := range failed {
+				// Messages can share their underlying data, in which case
+				// the failure has already been moved by an earlier one.
+				if e := part.ErrorGet(); e != nil {
+					part.MetaSetMut(p.errorMeta, errorToObject(e))
+					part.ErrorSet(nil)
+				}
+			}
+			if len(p.catch) == 0 {
+				return []message.Batch{failed}, nil
+			}
+			return processor.ExecuteAll(ctx.Context(), p.catch, failed)
+		})
 		if cerr != nil {
 			return nil, cerr
 		}
@@ -189,6 +200,10 @@ func (p *tryCatchProc) ProcessBatch(ctx *processor.BatchProcContext, msg message
 	}
 
 	return []message.Batch{resMsg}, nil
+}
+
+func partHasFailed(p *message.Part) bool {
+	return p != nil && p.ErrorGet() != nil
 }
 
 func (p *tryCatchProc) Close(ctx context.Context) error {
