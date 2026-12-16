@@ -87,18 +87,18 @@ func (m *Type) scrubStreamConfig(rawSource any) (any, error) {
 
 	var node yaml.Node
 	if err := node.Encode(rawSource); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("encoding stream config: %w", err)
 	}
 
 	sanitConf := docs.NewSanitiseConfig(m.manager.Environment())
 	sanitConf.ScrubSecrets = true
 	if err := stream.Spec().SanitiseYAML(&node, sanitConf); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("scrubbing stream config secrets: %w", err)
 	}
 
 	var scrubbed any
 	if err := node.Decode(&scrubbed); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("decoding scrubbed stream config: %w", err)
 	}
 	return scrubbed, nil
 }
