@@ -79,6 +79,14 @@ func LintYAMLBytes(lintConf docs.LintConfig, rawBytes []byte) ([]docs.Lint, erro
 //
 // An modTime timestamp is returned if the modtime of the file is available.
 func (r *Reader) ReadFileEnvSwap(ctx context.Context, path string) (configBytes []byte, lints []docs.Lint, modTime time.Time, err error) {
+	_, configBytes, lints, modTime, err = r.readFileEnvSwap(ctx, path)
+	return
+}
+
+// readFileEnvSwap is ReadFileEnvSwap that also returns the contents of the
+// file as they were before the environment variable interpolations were
+// replaced.
+func (r *Reader) readFileEnvSwap(ctx context.Context, path string) (rawBytes, configBytes []byte, lints []docs.Lint, modTime time.Time, err error) {
 	var configFile fs.File
 	if configFile, err = r.fs.Open(path); err != nil {
 		return
@@ -91,6 +99,7 @@ func (r *Reader) ReadFileEnvSwap(ctx context.Context, path string) (configBytes 
 	if configBytes, err = io.ReadAll(configFile); err != nil {
 		return
 	}
+	rawBytes = configBytes
 
 	if !utf8.Valid(configBytes) {
 		lints = append(lints, docs.NewLintError(

@@ -103,6 +103,21 @@ func (m *Type) scrubStreamConfig(rawSource any) (any, error) {
 	return scrubbed, nil
 }
 
+// replaceEnvVariables replaces the environment variable interpolations of a
+// config. When bestAttempt is true, missing environment variables are replaced
+// with an empty string rather than returning an error.
+func replaceEnvVariables(confBytes []byte, bestAttempt bool) ([]byte, error) {
+	replaced, err := config.NewReader("", nil).ReplaceEnvVariables(context.TODO(), confBytes)
+	if err != nil {
+		var errEnvMissing *config.ErrMissingEnvVars
+		if bestAttempt && errors.As(err, &errEnvMissing) {
+			return errEnvMissing.BestAttempt, nil
+		}
+		return nil, err
+	}
+	return replaced, nil
+}
+
 // containsScrubbedSecret reports whether any value within a config is the
 // placeholder of a scrubbed secret.
 func containsScrubbedSecret(v any) bool {
@@ -370,13 +385,9 @@ func (m *Type) HandleStreamCRUD(w http.ResponseWriter, r *http.Request) {
 
 		ignoreLints := r.URL.Query().Get("chilled") == "true"
 
-		if confBytes, err = config.NewReader("", nil).ReplaceEnvVariables(context.TODO(), confBytes); err != nil {
-			var errEnvMissing *config.ErrMissingEnvVars
-			if ignoreLints && errors.As(err, &errEnvMissing) {
-				confBytes = errEnvMissing.BestAttempt
-			} else {
-				return
-			}
+		rawBytes := confBytes
+		if confBytes, err = replaceEnvVariables(confBytes, ignoreLints); err != nil {
+			return
 		}
 
 		var node *yaml.Node
@@ -402,6 +413,10 @@ func (m *Type) HandleStreamCRUD(w http.ResponseWriter, r *http.Request) {
 		if pConf, err = stream.Spec().ParsedConfigFromAny(node); err != nil {
 			return
 		}
+
+		// The raw source is returned by GET, so it keeps the environment
+		// variable interpolations rather than their values.
+		rawSource = config.UnresolvedRawSource(rawBytes, rawSource)
 		confOut, err = stream.FromParsed(m.manager.Environment(), pConf, rawSource)
 		return
 	}
@@ -410,6 +425,8 @@ func (m *Type) HandleStreamCRUD(w http.ResponseWriter, r *http.Request) {
 		if patchBytes, err = io.ReadAll(r.Body); err != nil {
 			return
 		}
+
+		ignoreLints := r.URL.Query().Get("chilled") == "true"
 
 		cRoot := value.IClone(confIn.GetRawSource())
 
@@ -429,13 +446,23 @@ func (m *Type) HandleStreamCRUD(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		var confNode yaml.Node
-		if err = confNode.Encode(gObj.Data()); err != nil {
+		// The raw source of the stream keeps its environment variable
+		// interpolations, so they are replaced once the patch is merged in.
+		var confBytes []byte
+		if confBytes, err = yaml.Marshal(gObj.Data()); err != nil {
+			return
+		}
+		if confBytes, err = replaceEnvVariables(confBytes, ignoreLints); err != nil {
+			return
+		}
+
+		var confNode *yaml.Node
+		if confNode, err = docs.UnmarshalYAML(confBytes); err != nil {
 			return
 		}
 
 		var pConf *docs.ParsedConfig
-		if pConf, err = stream.Spec().ParsedConfigFromAny(&confNode); err != nil {
+		if pConf, err = stream.Spec().ParsedConfigFromAny(confNode); err != nil {
 			return
 		}
 		confOut, err = stream.FromParsed(m.manager.Environment(), pConf, gObj.Data())
