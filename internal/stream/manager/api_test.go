@@ -4,6 +4,7 @@ package manager_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -516,6 +517,11 @@ func TestTypeAPIStreamEnvOverridesPreserveDocument(t *testing.T) {
 	require.NoError(t, err)
 
 	mgr := manager.New(res)
+	// Stop the streams before the working directory is restored, otherwise a
+	// file output may still open its relative path in another test's directory.
+	t.Cleanup(func() {
+		assert.NoError(t, mgr.Stop(context.Background()))
+	})
 	r := router(mgr)
 
 	readMapping := func(t *testing.T, id string) any {
@@ -592,6 +598,9 @@ func TestTypeAPIStreamEnvOverridesPreserveScalars(t *testing.T) {
 	require.NoError(t, err)
 
 	mgr := manager.New(res)
+	t.Cleanup(func() {
+		assert.NoError(t, mgr.Stop(context.Background()))
+	})
 	r := router(mgr)
 
 	// `2024-01-02` is a valid YAML timestamp, so a decode/re-encode round trip
