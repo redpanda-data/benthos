@@ -414,10 +414,12 @@ func (m *Type) HandleStreamCRUD(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		if confOut, err = stream.FromParsed(m.manager.Environment(), pConf, rawSource); err != nil {
+			return
+		}
 		// The raw source is returned by GET, so it keeps the environment
 		// variable interpolations rather than their values.
-		rawSource = config.UnresolvedRawSource(rawBytes, rawSource)
-		confOut, err = stream.FromParsed(m.manager.Environment(), pConf, rawSource)
+		confOut.SetUnresolvedRawSource(config.UnresolvedRawSource(rawBytes, rawSource))
 		return
 	}
 	patchConfig := func(confIn stream.Config) (confOut stream.Config, err error) {
@@ -428,8 +430,12 @@ func (m *Type) HandleStreamCRUD(w http.ResponseWriter, r *http.Request) {
 
 		ignoreLints := r.URL.Query().Get("chilled") == "true"
 
-		cRoot := value.IClone(confIn.GetRawSource())
-
+		// The patch is merged into both sources of the stream: the raw
+		// source, which keeps the environment variable interpolations and is
+		// returned by GET, and the resolved source, which the stream runs
+		// with. The patch merged into the resolved source has its environment
+		// variables replaced in its bytes, as POST and PUT do for a config, so
+		// fields that the patch does not change keep the values they ran with.
 		var pRoot any
 		if err = yaml.Unmarshal(patchBytes, &pRoot); err != nil {
 			return
@@ -439,33 +445,50 @@ func (m *Type) HandleStreamCRUD(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		gObj := gabs.Wrap(cRoot)
-		if err = gObj.MergeFn(gabs.Wrap(pRoot), func(destination, source any) any {
-			return source
-		}); err != nil {
+		var resolvedPatchBytes []byte
+		if resolvedPatchBytes, err = replaceEnvVariables(patchBytes, ignoreLints); err != nil {
+			return
+		}
+		var pResolved any
+		if err = yaml.Unmarshal(resolvedPatchBytes, &pResolved); err != nil {
+			return
+		}
+		if containsScrubbedSecret(pResolved) {
+			err = errScrubbedSecret
 			return
 		}
 
-		// The raw source of the stream keeps its environment variable
-		// interpolations, so they are replaced once the patch is merged in.
-		var confBytes []byte
-		if confBytes, err = yaml.Marshal(gObj.Data()); err != nil {
+		merge := func(root, patch any) (any, error) {
+			gObj := gabs.Wrap(value.IClone(root))
+			if err := gObj.MergeFn(gabs.Wrap(patch), func(destination, source any) any {
+				return source
+			}); err != nil {
+				return nil, err
+			}
+			return gObj.Data(), nil
+		}
+
+		var rawSource, resolvedSource any
+		if rawSource, err = merge(confIn.GetRawSource(), pRoot); err != nil {
 			return
 		}
-		if confBytes, err = replaceEnvVariables(confBytes, ignoreLints); err != nil {
+		if resolvedSource, err = merge(confIn.GetResolvedSource(), pResolved); err != nil {
 			return
 		}
 
-		var confNode *yaml.Node
-		if confNode, err = docs.UnmarshalYAML(confBytes); err != nil {
+		var confNode yaml.Node
+		if err = confNode.Encode(resolvedSource); err != nil {
 			return
 		}
 
 		var pConf *docs.ParsedConfig
-		if pConf, err = stream.Spec().ParsedConfigFromAny(confNode); err != nil {
+		if pConf, err = stream.Spec().ParsedConfigFromAny(&confNode); err != nil {
 			return
 		}
-		confOut, err = stream.FromParsed(m.manager.Environment(), pConf, gObj.Data())
+		if confOut, err = stream.FromParsed(m.manager.Environment(), pConf, resolvedSource); err != nil {
+			return
+		}
+		confOut.SetUnresolvedRawSource(rawSource)
 		return
 	}
 

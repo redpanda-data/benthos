@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1247,7 +1248,7 @@ output:
 	}
 }
 
-// outputPlugin returns the parsed config of an output plugin, which is what the
+// pluginConfig returns the parsed config of a plugin, which is what the
 // stream runs with.
 func pluginConfig(t *testing.T, plugin any) *gabs.Container {
 	t.Helper()
@@ -1369,4 +1370,116 @@ output:
 	response = do("PATCH", "/streams/foo?chilled=true", missingPatch)
 	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 	requireRunning("http://localhost:3/post?api_key=")
+}
+
+func TestTypeAPIPatchKeepsEnvVarValues(t *testing.T) {
+	envValues := map[string]string{
+		"X-Comment": "abc #def",
+		"X-Colon":   "a: b",
+		"X-Alias":   "*x",
+		"X-Brace":   "{x",
+		"X-Dash":    "- x",
+		"X-Number":  "12345",
+		"X-Bool":    "true",
+		"X-Lines":   "line one\nline two",
+	}
+	headers := ""
+	for i, name := range []string{"X-Comment", "X-Colon", "X-Alias", "X-Brace", "X-Dash", "X-Number", "X-Bool", "X-Lines"} {
+		envName := fmt.Sprintf("STREAM_API_PATCH_ENV_TEST_%d", i)
+		t.Setenv(envName, envValues[name])
+		headers += fmt.Sprintf("      %v: \"${%v}\"\n", name, envName)
+	}
+	t.Setenv("STREAM_API_PATCH_ENV_TEST_MAX_IN_FLIGHT", "7")
+
+	// Without quotes, a value is read as YAML, as POST and PUT do: a list or
+	// a map is structure and a comment is cut off.
+	t.Setenv("STREAM_API_PATCH_ENV_TEST_PROCESSORS", `[{mapping: 'root = "from env"'}]`)
+	t.Setenv("STREAM_API_PATCH_ENV_TEST_METADATA", `{include_prefixes: [x_]}`)
+	t.Setenv("STREAM_API_PATCH_ENV_TEST_UNQUOTED", "abc #def")
+
+	res, err := bmanager.New(bmanager.NewResourceConfig())
+	require.NoError(t, err)
+
+	mgr := manager.New(res)
+	t.Cleanup(func() {
+		_ = mgr.Stop(t.Context())
+	})
+
+	r := router(mgr)
+
+	do := func(verb, url string, payload any) *httptest.ResponseRecorder {
+		t.Helper()
+		response := httptest.NewRecorder()
+		r.ServeHTTP(response, genRequest(verb, url, payload))
+		return response
+	}
+
+	requireRunning := func(verb string) {
+		t.Helper()
+		info, err := mgr.Read("foo")
+		require.NoError(t, err)
+		conf := info.Config()
+		node, ok := conf.Output.Plugin.(*yaml.Node)
+		require.True(t, ok, "%T", conf.Output.Plugin)
+
+		// Decoded into the types of the fields, as the output reads them.
+		var plugin struct {
+			Verb        string            `yaml:"verb"`
+			MaxInFlight int               `yaml:"max_in_flight"`
+			Headers     map[string]string `yaml:"headers"`
+			Metadata    struct {
+				IncludePrefixes []string `yaml:"include_prefixes"`
+			} `yaml:"metadata"`
+		}
+		require.NoError(t, node.Decode(&plugin))
+		assert.Equal(t, verb, plugin.Verb)
+		assert.Equal(t, 7, plugin.MaxInFlight)
+		wantHeaders := map[string]string{"X-Unquoted": "abc"}
+		maps.Copy(wantHeaders, envValues)
+		assert.Equal(t, wantHeaders, plugin.Headers)
+		assert.Equal(t, []string{"x_"}, plugin.Metadata.IncludePrefixes)
+
+		require.Len(t, conf.Pipeline.Processors, 1)
+		assert.Equal(t, "mapping", conf.Pipeline.Processors[0].Type)
+		assert.Equal(t, `root = "from env"`, pluginConfig(t, conf.Pipeline.Processors[0].Plugin).Data())
+
+		// GET returns the references as they were written.
+		response := do("GET", "/streams/foo", nil)
+		require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+		var got getBody
+		require.NoError(t, json.Unmarshal(response.Body.Bytes(), &got))
+		gConf := gabs.Wrap(got.Config)
+		assert.Equal(t, "${STREAM_API_PATCH_ENV_TEST_PROCESSORS}", gConf.S("pipeline", "processors").Data())
+		assert.Equal(t, "${STREAM_API_PATCH_ENV_TEST_METADATA}", gConf.S("output", "http_client", "metadata").Data())
+		assert.Equal(t, "${STREAM_API_PATCH_ENV_TEST_UNQUOTED}", gConf.S("output", "http_client", "headers", "X-Unquoted").Data())
+	}
+
+	response := do("POST", "/streams/foo", `
+input:
+  inproc: patch_env_test
+pipeline:
+  processors: ${STREAM_API_PATCH_ENV_TEST_PROCESSORS}
+output:
+  http_client:
+    url: http://localhost:1/post
+    verb: PUT
+    max_in_flight: ${STREAM_API_PATCH_ENV_TEST_MAX_IN_FLIGHT}
+    metadata: ${STREAM_API_PATCH_ENV_TEST_METADATA}
+    headers:
+      X-Unquoted: ${STREAM_API_PATCH_ENV_TEST_UNQUOTED}
+`+headers)
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	requireRunning("PUT")
+
+	// Patching an unrelated field keeps the values of the environment
+	// variables in the other fields as they are.
+	response = do("PATCH", "/streams/foo", map[string]any{
+		"output": map[string]any{
+			"http_client": map[string]any{
+				"verb": "POST",
+			},
+		},
+	})
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	requireRunning("POST")
 }

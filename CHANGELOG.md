@@ -7,7 +7,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
-- The streams mode API no longer returns secrets in plain text from `GET /streams/{id}`: secret fields and URLs that contain a password are replaced with `!!!SECRET_SCRUBBED!!!`, and environment variable references such as `${TOKEN}` are returned as written instead of with their values. A config that contains the placeholder is rejected by `POST`, `PUT` and `PATCH`, so that writing a config read from the API back cannot replace a secret with the placeholder. `PATCH` now replaces the environment variable references of the merged config, including those of the patch, and accepts `chilled=true` to allow missing ones. (@squiidz)
+- The streams mode API no longer returns secrets in plain text from `GET /streams/{id}`: secret fields and URLs that contain a password are replaced with `!!!SECRET_SCRUBBED!!!`, and environment variable references such as `${TOKEN}` are returned as written instead of with their values. A config that contains the placeholder is rejected by `POST`, `PUT` and `PATCH`, so that writing a config read from the API back cannot replace a secret with the placeholder. `PATCH` now replaces the environment variable references of the patch in the same way as `POST` and `PUT`, and accepts `chilled=true` to allow missing ones. (@squiidz)
 - Scrubbing the secrets of a config no longer fails when a secret field holds a number or a boolean, for example `password: 12345` or an environment variable that resolves to one. (@squiidz)
 
 ## 4.86.0 - 2026-12-07

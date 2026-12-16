@@ -65,7 +65,6 @@ func (r *Reader) readStreamFileConfig(path string) (conf stream.Config, lints []
 
 	var rawSource any
 	_ = rawNode.Decode(&rawSource)
-	rawSource = UnresolvedRawSource(rawBytes, rawSource)
 
 	confSpec := append(docs.FieldSpecs{}, r.specStreamOnly...)
 	confSpec = append(confSpec, test.ConfigSpecs()...)
@@ -81,7 +80,10 @@ func (r *Reader) readStreamFileConfig(path string) (conf stream.Config, lints []
 		return
 	}
 
-	conf, err = stream.FromParsed(r.lintConf.DocsProvider, pConf, rawSource)
+	if conf, err = stream.FromParsed(r.lintConf.DocsProvider, pConf, rawSource); err != nil {
+		return
+	}
+	conf.SetUnresolvedRawSource(UnresolvedRawSource(rawBytes, rawSource))
 	return
 }
 
