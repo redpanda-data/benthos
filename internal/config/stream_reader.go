@@ -49,7 +49,8 @@ func (r *Reader) readStreamFileConfig(path string) (conf stream.Config, lints []
 	var confBytes []byte
 	var dLints []docs.Lint
 	var modTime time.Time
-	if confBytes, dLints, modTime, err = r.ReadFileEnvSwap(context.TODO(), path); err != nil {
+	var rawBytes []byte
+	if rawBytes, confBytes, dLints, modTime, err = r.readFileEnvSwap(context.TODO(), path); err != nil {
 		return
 	}
 	for _, l := range dLints {
@@ -79,7 +80,10 @@ func (r *Reader) readStreamFileConfig(path string) (conf stream.Config, lints []
 		return
 	}
 
-	conf, err = stream.FromParsed(r.lintConf.DocsProvider, pConf, rawSource)
+	if conf, err = stream.FromParsed(r.lintConf.DocsProvider, pConf, rawSource); err != nil {
+		return
+	}
+	conf.SetUnresolvedRawSource(UnresolvedRawSource(rawBytes, rawSource))
 	return
 }
 

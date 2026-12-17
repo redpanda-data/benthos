@@ -25,12 +25,34 @@ type Config struct {
 	Pipeline pipeline.Config `yaml:"pipeline"`
 	Output   output.Config   `yaml:"output"`
 
-	rawSource any
+	rawSource      any
+	resolvedSource any
 }
 
 // GetRawSource returns the stream config raw source.
 func (c *Config) GetRawSource() any {
 	return c.rawSource
+}
+
+// GetResolvedSource returns the raw source of the stream config with its
+// environment variable interpolations replaced, which is the config the
+// stream runs with. It is the raw source unless SetUnresolvedRawSource was
+// called.
+func (c *Config) GetResolvedSource() any {
+	if c.resolvedSource != nil {
+		return c.resolvedSource
+	}
+	return c.rawSource
+}
+
+// SetUnresolvedRawSource sets the raw source to the config as it was before
+// its environment variable interpolations were replaced, and keeps the
+// current raw source as the resolved source.
+func (c *Config) SetUnresolvedRawSource(rawSource any) {
+	if c.resolvedSource == nil {
+		c.resolvedSource = c.rawSource
+	}
+	c.rawSource = rawSource
 }
 
 // FromParsed extracts the stream fields from the parsed config and returns a stream config.

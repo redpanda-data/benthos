@@ -11,6 +11,8 @@ import (
 	"regexp"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/redpanda-data/benthos/v4/internal/docs"
 )
 
 var (
@@ -138,4 +140,24 @@ func (r *Reader) ReplaceEnvVariables(ctx context.Context, inBytes []byte) (repla
 		replaced = nil
 	}
 	return
+}
+
+// UnresolvedRawSource decodes the raw source of a config from its bytes as
+// they were before the environment variable interpolations were replaced, so
+// that the values of environment variables are not kept in it. The raw source
+// of a config is what APIs return to show the config, and the value of an
+// environment variable can be a secret in a field that is not marked as one.
+//
+// When the bytes cannot be decoded without the replacement, resolved, the
+// raw source decoded after the replacement, is returned instead.
+func UnresolvedRawSource(rawBytes []byte, resolved any) any {
+	node, err := docs.UnmarshalYAML(rawBytes)
+	if err != nil {
+		return resolved
+	}
+	var rawSource any
+	if err := node.Decode(&rawSource); err != nil {
+		return resolved
+	}
+	return rawSource
 }

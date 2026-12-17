@@ -52,7 +52,9 @@ func (m *Type) registerEndpoints(enableCrud bool) {
 		"/streams/{id}",
 		"Perform CRUD operations on streams, supporting POST (Create),"+
 			" GET (Read), PUT (Update), PATCH (Patch update)"+
-			" and DELETE (Delete).",
+			" and DELETE (Delete). The config returned by GET has its"+
+			" secrets replaced with a placeholder, which is rejected by"+
+			" POST, PUT and PATCH.",
 		m.HandleStreamCRUD,
 	)
 	m.manager.RegisterEndpoint(
@@ -62,6 +64,86 @@ func (m *Type) registerEndpoints(enableCrud bool) {
 			" streams will be replaced by this new set.",
 		m.HandleStreamsCRUD,
 	)
+}
+
+// scrubbedSecretValue is the placeholder that replaces secret values in the
+// stream configs returned by this API.
+const scrubbedSecretValue = "!!!SECRET_SCRUBBED!!!"
+
+// errScrubbedSecret is returned when a submitted config still carries the
+// placeholder of a scrubbed secret, which would otherwise replace the real
+// secret of the stream.
+var errScrubbedSecret = fmt.Errorf(
+	"config contains the placeholder %q that replaces secrets in configs returned by this API, set the real value instead, or use PATCH and omit the field in order to keep its current value",
+	scrubbedSecretValue,
+)
+
+// scrubStreamConfig returns a copy of the raw source of a stream config where
+// the values of secret fields are replaced with a placeholder.
+func (m *Type) scrubStreamConfig(rawSource any) (any, error) {
+	if rawSource == nil {
+		return nil, nil
+	}
+
+	var node yaml.Node
+	if err := node.Encode(rawSource); err != nil {
+		return nil, fmt.Errorf("encoding stream config: %w", err)
+	}
+
+	sanitConf := docs.NewSanitiseConfig(m.manager.Environment())
+	sanitConf.ScrubSecrets = true
+	if err := stream.Spec().SanitiseYAML(&node, sanitConf); err != nil {
+		return nil, fmt.Errorf("scrubbing stream config secrets: %w", err)
+	}
+
+	var scrubbed any
+	if err := node.Decode(&scrubbed); err != nil {
+		return nil, fmt.Errorf("decoding scrubbed stream config: %w", err)
+	}
+	return scrubbed, nil
+}
+
+// replaceEnvVariables replaces the environment variable interpolations of a
+// config. When bestAttempt is true, missing environment variables are replaced
+// with an empty string rather than returning an error.
+func replaceEnvVariables(confBytes []byte, bestAttempt bool) ([]byte, error) {
+	replaced, err := config.NewReader("", nil).ReplaceEnvVariables(context.TODO(), confBytes)
+	if err != nil {
+		var errEnvMissing *config.ErrMissingEnvVars
+		if bestAttempt && errors.As(err, &errEnvMissing) {
+			return errEnvMissing.BestAttempt, nil
+		}
+		return nil, err
+	}
+	return replaced, nil
+}
+
+// containsScrubbedSecret reports whether any value within a config is the
+// placeholder of a scrubbed secret.
+func containsScrubbedSecret(v any) bool {
+	switch t := v.(type) {
+	case string:
+		return t == scrubbedSecretValue
+	case map[string]any:
+		for _, e := range t {
+			if containsScrubbedSecret(e) {
+				return true
+			}
+		}
+	case map[any]any:
+		for _, e := range t {
+			if containsScrubbedSecret(e) {
+				return true
+			}
+		}
+	case []any:
+		for _, e := range t {
+			if containsScrubbedSecret(e) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 type lintErrors struct {
@@ -178,6 +260,10 @@ func (m *Type) HandleStreamsCRUD(w http.ResponseWriter, r *http.Request) {
 			if requestErr = newConf.Decode(&rawSource); requestErr != nil {
 				return
 			}
+			if containsScrubbedSecret(rawSource) {
+				requestErr = fmt.Errorf("stream '%v': %w", id, errScrubbedSecret)
+				return
+			}
 			var pConf *docs.ParsedConfig
 			if pConf, requestErr = spec.ParsedConfigFromAny(&newConf); requestErr != nil {
 				return
@@ -191,6 +277,10 @@ func (m *Type) HandleStreamsCRUD(w http.ResponseWriter, r *http.Request) {
 		if _, exists := infos[id]; !exists {
 			var rawSource any
 			if requestErr = conf.Decode(&rawSource); requestErr != nil {
+				return
+			}
+			if containsScrubbedSecret(rawSource) {
+				requestErr = fmt.Errorf("stream '%v': %w", id, errScrubbedSecret)
 				return
 			}
 			var pConf *docs.ParsedConfig
@@ -295,13 +385,9 @@ func (m *Type) HandleStreamCRUD(w http.ResponseWriter, r *http.Request) {
 
 		ignoreLints := r.URL.Query().Get("chilled") == "true"
 
-		if confBytes, err = config.NewReader("", nil).ReplaceEnvVariables(context.TODO(), confBytes); err != nil {
-			var errEnvMissing *config.ErrMissingEnvVars
-			if ignoreLints && errors.As(err, &errEnvMissing) {
-				confBytes = errEnvMissing.BestAttempt
-			} else {
-				return
-			}
+		rawBytes := confBytes
+		if confBytes, err = replaceEnvVariables(confBytes, ignoreLints); err != nil {
+			return
 		}
 
 		var node *yaml.Node
@@ -318,12 +404,22 @@ func (m *Type) HandleStreamCRUD(w http.ResponseWriter, r *http.Request) {
 
 		var rawSource any
 		_ = node.Decode(&rawSource)
+		if containsScrubbedSecret(rawSource) {
+			err = errScrubbedSecret
+			return
+		}
 
 		var pConf *docs.ParsedConfig
 		if pConf, err = stream.Spec().ParsedConfigFromAny(node); err != nil {
 			return
 		}
-		confOut, err = stream.FromParsed(m.manager.Environment(), pConf, rawSource)
+
+		if confOut, err = stream.FromParsed(m.manager.Environment(), pConf, rawSource); err != nil {
+			return
+		}
+		// The raw source is returned by GET, so it keeps the environment
+		// variable interpolations rather than their values.
+		confOut.SetUnresolvedRawSource(config.UnresolvedRawSource(rawBytes, rawSource))
 		return
 	}
 	patchConfig := func(confIn stream.Config) (confOut stream.Config, err error) {
@@ -332,22 +428,56 @@ func (m *Type) HandleStreamCRUD(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		cRoot := value.IClone(confIn.GetRawSource())
+		ignoreLints := r.URL.Query().Get("chilled") == "true"
 
+		// The patch is merged into both sources of the stream: the raw
+		// source, which keeps the environment variable interpolations and is
+		// returned by GET, and the resolved source, which the stream runs
+		// with. The patch merged into the resolved source has its environment
+		// variables replaced in its bytes, as POST and PUT do for a config, so
+		// fields that the patch does not change keep the values they ran with.
 		var pRoot any
 		if err = yaml.Unmarshal(patchBytes, &pRoot); err != nil {
 			return
 		}
+		if containsScrubbedSecret(pRoot) {
+			err = errScrubbedSecret
+			return
+		}
 
-		gObj := gabs.Wrap(cRoot)
-		if err = gObj.MergeFn(gabs.Wrap(pRoot), func(destination, source any) any {
-			return source
-		}); err != nil {
+		var resolvedPatchBytes []byte
+		if resolvedPatchBytes, err = replaceEnvVariables(patchBytes, ignoreLints); err != nil {
+			return
+		}
+		var pResolved any
+		if err = yaml.Unmarshal(resolvedPatchBytes, &pResolved); err != nil {
+			return
+		}
+		if containsScrubbedSecret(pResolved) {
+			err = errScrubbedSecret
+			return
+		}
+
+		merge := func(root, patch any) (any, error) {
+			gObj := gabs.Wrap(value.IClone(root))
+			if err := gObj.MergeFn(gabs.Wrap(patch), func(destination, source any) any {
+				return source
+			}); err != nil {
+				return nil, err
+			}
+			return gObj.Data(), nil
+		}
+
+		var rawSource, resolvedSource any
+		if rawSource, err = merge(confIn.GetRawSource(), pRoot); err != nil {
+			return
+		}
+		if resolvedSource, err = merge(confIn.GetResolvedSource(), pResolved); err != nil {
 			return
 		}
 
 		var confNode yaml.Node
-		if err = confNode.Encode(gObj.Data()); err != nil {
+		if err = confNode.Encode(resolvedSource); err != nil {
 			return
 		}
 
@@ -355,7 +485,10 @@ func (m *Type) HandleStreamCRUD(w http.ResponseWriter, r *http.Request) {
 		if pConf, err = stream.Spec().ParsedConfigFromAny(&confNode); err != nil {
 			return
 		}
-		confOut, err = stream.FromParsed(m.manager.Environment(), pConf, gObj.Data())
+		if confOut, err = stream.FromParsed(m.manager.Environment(), pConf, resolvedSource); err != nil {
+			return
+		}
+		confOut.SetUnresolvedRawSource(rawSource)
 		return
 	}
 
@@ -391,7 +524,13 @@ func (m *Type) HandleStreamCRUD(w http.ResponseWriter, r *http.Request) {
 		var info *StreamStatus
 		if info, serverErr = m.Read(id); serverErr == nil {
 			conf := info.Config()
-			sanit := conf.GetRawSource()
+
+			// The raw source holds secrets in plain text, including those
+			// that were set with environment variables.
+			var sanit any
+			if sanit, serverErr = m.scrubStreamConfig(conf.GetRawSource()); serverErr != nil {
+				return
+			}
 
 			var bodyBytes []byte
 			if bodyBytes, serverErr = json.Marshal(struct {

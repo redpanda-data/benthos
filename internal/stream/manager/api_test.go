@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -290,7 +291,13 @@ func TestTypeAPIBasicOperations(t *testing.T) {
 	info = parseGetBody(t, response.Body)
 
 	assert.True(t, info.Active)
-	assert.Equal(t, `root.meow = 5`, gabs.Wrap(info.Config).S("input", "generate", "mapping").Data())
+	assert.Equal(t, "${__TEST_INPUT_MAPPING}", gabs.Wrap(info.Config).S("input", "generate", "mapping").Data())
+
+	// The stream runs with the value of the environment variable.
+	status, err := mgr.Read("fooEnv")
+	require.NoError(t, err)
+	envConf := status.Config()
+	assert.Equal(t, `root.meow = 5`, pluginConfig(t, envConf.Input.Plugin).S("mapping").Data())
 
 	request = genRequest("DELETE", "/streams/fooEnv", conf)
 	response = httptest.NewRecorder()
@@ -1014,4 +1021,465 @@ output:
 		r.ServeHTTP(response, request)
 		return response.Code == http.StatusServiceUnavailable
 	}, time.Second*10, time.Millisecond*50)
+}
+
+func TestTypeAPIGetScrubsSecrets(t *testing.T) {
+	const (
+		scrubbed   = "!!!SECRET_SCRUBBED!!!"
+		envSecret  = "s3cr3t-from-env"
+		urlSecret  = "s3cr3t-in-url"
+		rawPayload = `
+input:
+  inproc: scrub_secrets_test
+output:
+  http_client:
+    url: http://localhost:1/post
+    verb: PUT
+    oauth2:
+      token_url: http://admin:s3cr3t-in-url@localhost:1/token
+    basic_auth:
+      enabled: true
+      username: admin
+      password: ${STREAM_API_SCRUB_TEST_PASSWORD}
+`
+	)
+	t.Setenv("STREAM_API_SCRUB_TEST_PASSWORD", envSecret)
+
+	res, err := bmanager.New(bmanager.NewResourceConfig())
+	require.NoError(t, err)
+
+	mgr := manager.New(res)
+	t.Cleanup(func() {
+		_ = mgr.Stop(t.Context())
+	})
+
+	r := router(mgr)
+
+	do := func(verb, url string, payload any) *httptest.ResponseRecorder {
+		t.Helper()
+		response := httptest.NewRecorder()
+		r.ServeHTTP(response, genRequest(verb, url, payload))
+		return response
+	}
+
+	storedSecrets := func() (password, url any) {
+		t.Helper()
+		info, err := mgr.Read("foo")
+		require.NoError(t, err)
+		conf := info.Config()
+		gObj := gabs.Wrap(conf.GetRawSource())
+		return gObj.S("output", "http_client", "basic_auth", "password").Data(),
+			gObj.S("output", "http_client", "oauth2", "token_url").Data()
+	}
+	requireSecretsKept := func() {
+		t.Helper()
+		password, url := storedSecrets()
+		require.Equal(t, "${STREAM_API_SCRUB_TEST_PASSWORD}", password)
+		require.Equal(t, "http://admin:"+urlSecret+"@localhost:1/token", url)
+
+		// The stream runs with the value of the environment variable.
+		info, err := mgr.Read("foo")
+		require.NoError(t, err)
+		conf := info.Config()
+		assert.Equal(t, envSecret, pluginConfig(t, conf.Output.Plugin).S("basic_auth", "password").Data())
+	}
+
+	response := do("POST", "/streams/foo", rawPayload)
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	requireSecretsKept()
+
+	// Secrets are not returned, everything else is.
+	response = do("GET", "/streams/foo", nil)
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+
+	body := response.Body.String()
+	assert.NotContains(t, body, envSecret)
+	assert.NotContains(t, body, urlSecret)
+
+	var got getBody
+	require.NoError(t, json.Unmarshal([]byte(body), &got))
+	assert.True(t, got.Active)
+
+	gConf := gabs.Wrap(got.Config)
+	assert.Equal(t, "${STREAM_API_SCRUB_TEST_PASSWORD}", gConf.S("output", "http_client", "basic_auth", "password").Data())
+	assert.Equal(t, scrubbed, gConf.S("output", "http_client", "oauth2", "token_url").Data())
+	assert.Equal(t, "http://localhost:1/post", gConf.S("output", "http_client", "url").Data())
+	assert.Equal(t, "admin", gConf.S("output", "http_client", "basic_auth", "username").Data())
+	assert.Equal(t, "PUT", gConf.S("output", "http_client", "verb").Data())
+	assert.Equal(t, "scrub_secrets_test", gConf.S("input", "inproc").Data())
+
+	// Reading does not alter the stored config.
+	requireSecretsKept()
+
+	// Writing a scrubbed config back is rejected rather than replacing the
+	// secrets with the placeholder.
+	response = do("PUT", "/streams/foo", got.Config)
+	require.Equal(t, http.StatusBadRequest, response.Code, response.Body.String())
+	assert.Contains(t, response.Body.String(), scrubbed)
+	requireSecretsKept()
+
+	response = do("PUT", "/streams/foo?chilled=true", got.Config)
+	require.Equal(t, http.StatusBadRequest, response.Code, response.Body.String())
+	requireSecretsKept()
+
+	response = do("POST", "/streams/bar", got.Config)
+	require.Equal(t, http.StatusBadRequest, response.Code, response.Body.String())
+	assert.Contains(t, response.Body.String(), scrubbed)
+
+	response = do("POST", "/streams", map[string]any{"foo": got.Config})
+	require.Equal(t, http.StatusBadRequest, response.Code, response.Body.String())
+	assert.Contains(t, response.Body.String(), scrubbed)
+	requireSecretsKept()
+
+	response = do("POST", "/streams", map[string]any{"foo": harmlessConf(), "bar": got.Config})
+	require.Equal(t, http.StatusBadRequest, response.Code, response.Body.String())
+	requireSecretsKept()
+
+	response = do("PATCH", "/streams/foo", map[string]any{
+		"output": map[string]any{
+			"http_client": map[string]any{
+				"basic_auth": map[string]any{
+					"password": scrubbed,
+				},
+			},
+		},
+	})
+	require.Equal(t, http.StatusBadRequest, response.Code, response.Body.String())
+	assert.Contains(t, response.Body.String(), scrubbed)
+	requireSecretsKept()
+
+	// A patch that leaves the secret fields out keeps their values.
+	response = do("PATCH", "/streams/foo?timeout=5s", map[string]any{
+		"output": map[string]any{
+			"http_client": map[string]any{
+				"verb": "POST",
+			},
+		},
+	})
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	requireSecretsKept()
+
+	response = do("GET", "/streams/foo", nil)
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	assert.NotContains(t, response.Body.String(), envSecret)
+	assert.NotContains(t, response.Body.String(), urlSecret)
+	got = getBody{}
+	require.NoError(t, json.Unmarshal(response.Body.Bytes(), &got))
+	assert.Equal(t, "POST", gabs.Wrap(got.Config).S("output", "http_client", "verb").Data())
+}
+
+func TestTypeAPIGetScrubsNonStringSecrets(t *testing.T) {
+	const scrubbed = "!!!SECRET_SCRUBBED!!!"
+
+	t.Setenv("STREAM_API_SCRUB_TEST_NUMBER", "98765")
+	t.Setenv("STREAM_API_SCRUB_TEST_BOOL", "true")
+
+	tests := []struct {
+		name     string
+		password string
+		stored   any
+		got      any
+		leak     string
+	}{
+		{name: "number", password: "12345", stored: 12345, got: scrubbed, leak: "12345"},
+		{name: "float", password: "123.45", stored: 123.45, got: scrubbed, leak: "123.45"},
+		{name: "bool", password: "false", stored: false, got: scrubbed},
+		{name: "env var number", password: "${STREAM_API_SCRUB_TEST_NUMBER}", stored: "${STREAM_API_SCRUB_TEST_NUMBER}", got: "${STREAM_API_SCRUB_TEST_NUMBER}", leak: "98765"},
+		{name: "env var bool", password: "${STREAM_API_SCRUB_TEST_BOOL}", stored: "${STREAM_API_SCRUB_TEST_BOOL}", got: "${STREAM_API_SCRUB_TEST_BOOL}"},
+		{name: "quoted number", password: `"12345"`, stored: "12345", got: scrubbed, leak: "12345"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			res, err := bmanager.New(bmanager.NewResourceConfig())
+			require.NoError(t, err)
+
+			mgr := manager.New(res)
+			t.Cleanup(func() {
+				_ = mgr.Stop(t.Context())
+			})
+
+			r := router(mgr)
+
+			do := func(verb, url string, payload any) *httptest.ResponseRecorder {
+				t.Helper()
+				response := httptest.NewRecorder()
+				r.ServeHTTP(response, genRequest(verb, url, payload))
+				return response
+			}
+
+			response := do("POST", "/streams/foo", `
+input:
+  inproc: scrub_secrets_test
+output:
+  http_client:
+    url: http://localhost:1/post
+    basic_auth:
+      enabled: true
+      username: admin
+      password: `+test.password+`
+`)
+			require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+
+			storedPassword := func() any {
+				t.Helper()
+				info, err := mgr.Read("foo")
+				require.NoError(t, err)
+				conf := info.Config()
+				return gabs.Wrap(conf.GetRawSource()).S("output", "http_client", "basic_auth", "password").Data()
+			}
+			require.Equal(t, test.stored, storedPassword())
+
+			response = do("GET", "/streams/foo", nil)
+			require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+			if test.leak != "" {
+				assert.NotContains(t, response.Body.String(), test.leak)
+			}
+
+			var got getBody
+			require.NoError(t, json.Unmarshal(response.Body.Bytes(), &got))
+
+			gConf := gabs.Wrap(got.Config)
+			assert.Equal(t, test.got, gConf.S("output", "http_client", "basic_auth", "password").Data())
+			assert.Equal(t, "admin", gConf.S("output", "http_client", "basic_auth", "username").Data())
+
+			// Reading does not alter the stored config.
+			require.Equal(t, test.stored, storedPassword())
+		})
+	}
+}
+
+// pluginConfig returns the parsed config of a plugin, which is what the
+// stream runs with.
+func pluginConfig(t *testing.T, plugin any) *gabs.Container {
+	t.Helper()
+	node, ok := plugin.(*yaml.Node)
+	require.True(t, ok, "%T", plugin)
+	var v any
+	require.NoError(t, node.Decode(&v))
+	return gabs.Wrap(v)
+}
+
+func TestTypeAPIGetKeepsEnvVarReferences(t *testing.T) {
+	const token = "zz-t0k3n-from-env"
+	t.Setenv("STREAM_API_ENV_REF_TEST_TOKEN", token)
+
+	res, err := bmanager.New(bmanager.NewResourceConfig())
+	require.NoError(t, err)
+
+	mgr := manager.New(res)
+	t.Cleanup(func() {
+		_ = mgr.Stop(t.Context())
+	})
+
+	r := router(mgr)
+
+	do := func(verb, url string, payload any) *httptest.ResponseRecorder {
+		t.Helper()
+		response := httptest.NewRecorder()
+		r.ServeHTTP(response, genRequest(verb, url, payload))
+		return response
+	}
+
+	// The values of these fields are not secrets to the scrubber, so they
+	// are only kept out of GET by not storing the values of environment
+	// variables in the raw source.
+	const (
+		header   = "Bearer ${STREAM_API_ENV_REF_TEST_TOKEN}"
+		queryURL = "http://localhost:1/post?api_key=${STREAM_API_ENV_REF_TEST_TOKEN}"
+		userURL  = "http://u:${STREAM_API_ENV_REF_TEST_TOKEN}@localhost:1/x"
+	)
+
+	requireConfig := func(verb, url string) gabs.Container {
+		t.Helper()
+		response := do("GET", "/streams/foo", nil)
+		require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+		assert.NotContains(t, response.Body.String(), token)
+
+		var got getBody
+		require.NoError(t, json.Unmarshal(response.Body.Bytes(), &got))
+		gConf := gabs.Wrap(got.Config)
+		assert.Equal(t, header, gConf.S("output", "http_client", "headers", "Authorization").Data())
+		assert.Equal(t, url, gConf.S("output", "http_client", "url").Data())
+		assert.Equal(t, `root = "`+userURL+`"`, gConf.S("pipeline", "processors", "0", "mapping").Data())
+		assert.Equal(t, verb, gConf.S("output", "http_client", "verb").Data())
+		return *gConf
+	}
+
+	requireRunning := func(url string) {
+		t.Helper()
+		info, err := mgr.Read("foo")
+		require.NoError(t, err)
+		conf := info.Config()
+		plugin := pluginConfig(t, conf.Output.Plugin)
+		assert.Equal(t, "Bearer "+token, plugin.S("headers", "Authorization").Data())
+		assert.Equal(t, url, plugin.S("url").Data())
+	}
+
+	response := do("POST", "/streams/foo", `
+input:
+  inproc: env_ref_test
+pipeline:
+  processors:
+    - mapping: 'root = "`+userURL+`"'
+output:
+  http_client:
+    url: `+queryURL+`
+    verb: PUT
+    headers:
+      Authorization: "`+header+`"
+`)
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	requireRunning("http://localhost:1/post?api_key=" + token)
+	got := requireConfig("PUT", queryURL)
+
+	// A config read from GET can be written back as it is.
+	response = do("PUT", "/streams/foo", got.Data())
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	requireRunning("http://localhost:1/post?api_key=" + token)
+	requireConfig("PUT", queryURL)
+
+	// A patch is merged into the stored config before the environment
+	// variables are replaced, including those of the patch.
+	const patchedURL = "http://localhost:2/post?api_key=${STREAM_API_ENV_REF_TEST_TOKEN}"
+	response = do("PATCH", "/streams/foo", map[string]any{
+		"output": map[string]any{
+			"http_client": map[string]any{
+				"verb": "POST",
+				"url":  patchedURL,
+			},
+		},
+	})
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	requireRunning("http://localhost:2/post?api_key=" + token)
+	requireConfig("POST", patchedURL)
+
+	// A patch that references a missing environment variable is rejected
+	// unless it is chilled.
+	missingPatch := map[string]any{
+		"output": map[string]any{
+			"http_client": map[string]any{
+				"url": "http://localhost:3/post?api_key=${STREAM_API_ENV_REF_TEST_MISSING}",
+			},
+		},
+	}
+	response = do("PATCH", "/streams/foo", missingPatch)
+	require.Equal(t, http.StatusBadRequest, response.Code, response.Body.String())
+	assert.Contains(t, response.Body.String(), "STREAM_API_ENV_REF_TEST_MISSING")
+	requireRunning("http://localhost:2/post?api_key=" + token)
+
+	response = do("PATCH", "/streams/foo?chilled=true", missingPatch)
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	requireRunning("http://localhost:3/post?api_key=")
+}
+
+func TestTypeAPIPatchKeepsEnvVarValues(t *testing.T) {
+	envValues := map[string]string{
+		"X-Comment": "abc #def",
+		"X-Colon":   "a: b",
+		"X-Alias":   "*x",
+		"X-Brace":   "{x",
+		"X-Dash":    "- x",
+		"X-Number":  "12345",
+		"X-Bool":    "true",
+		"X-Lines":   "line one\nline two",
+	}
+	headers := ""
+	for i, name := range []string{"X-Comment", "X-Colon", "X-Alias", "X-Brace", "X-Dash", "X-Number", "X-Bool", "X-Lines"} {
+		envName := fmt.Sprintf("STREAM_API_PATCH_ENV_TEST_%d", i)
+		t.Setenv(envName, envValues[name])
+		headers += fmt.Sprintf("      %v: \"${%v}\"\n", name, envName)
+	}
+	t.Setenv("STREAM_API_PATCH_ENV_TEST_MAX_IN_FLIGHT", "7")
+
+	// Without quotes, a value is read as YAML, as POST and PUT do: a list or
+	// a map is structure and a comment is cut off.
+	t.Setenv("STREAM_API_PATCH_ENV_TEST_PROCESSORS", `[{mapping: 'root = "from env"'}]`)
+	t.Setenv("STREAM_API_PATCH_ENV_TEST_METADATA", `{include_prefixes: [x_]}`)
+	t.Setenv("STREAM_API_PATCH_ENV_TEST_UNQUOTED", "abc #def")
+
+	res, err := bmanager.New(bmanager.NewResourceConfig())
+	require.NoError(t, err)
+
+	mgr := manager.New(res)
+	t.Cleanup(func() {
+		_ = mgr.Stop(t.Context())
+	})
+
+	r := router(mgr)
+
+	do := func(verb, url string, payload any) *httptest.ResponseRecorder {
+		t.Helper()
+		response := httptest.NewRecorder()
+		r.ServeHTTP(response, genRequest(verb, url, payload))
+		return response
+	}
+
+	requireRunning := func(verb string) {
+		t.Helper()
+		info, err := mgr.Read("foo")
+		require.NoError(t, err)
+		conf := info.Config()
+		node, ok := conf.Output.Plugin.(*yaml.Node)
+		require.True(t, ok, "%T", conf.Output.Plugin)
+
+		// Decoded into the types of the fields, as the output reads them.
+		var plugin struct {
+			Verb        string            `yaml:"verb"`
+			MaxInFlight int               `yaml:"max_in_flight"`
+			Headers     map[string]string `yaml:"headers"`
+			Metadata    struct {
+				IncludePrefixes []string `yaml:"include_prefixes"`
+			} `yaml:"metadata"`
+		}
+		require.NoError(t, node.Decode(&plugin))
+		assert.Equal(t, verb, plugin.Verb)
+		assert.Equal(t, 7, plugin.MaxInFlight)
+		wantHeaders := map[string]string{"X-Unquoted": "abc"}
+		maps.Copy(wantHeaders, envValues)
+		assert.Equal(t, wantHeaders, plugin.Headers)
+		assert.Equal(t, []string{"x_"}, plugin.Metadata.IncludePrefixes)
+
+		require.Len(t, conf.Pipeline.Processors, 1)
+		assert.Equal(t, "mapping", conf.Pipeline.Processors[0].Type)
+		assert.Equal(t, `root = "from env"`, pluginConfig(t, conf.Pipeline.Processors[0].Plugin).Data())
+
+		// GET returns the references as they were written.
+		response := do("GET", "/streams/foo", nil)
+		require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+		var got getBody
+		require.NoError(t, json.Unmarshal(response.Body.Bytes(), &got))
+		gConf := gabs.Wrap(got.Config)
+		assert.Equal(t, "${STREAM_API_PATCH_ENV_TEST_PROCESSORS}", gConf.S("pipeline", "processors").Data())
+		assert.Equal(t, "${STREAM_API_PATCH_ENV_TEST_METADATA}", gConf.S("output", "http_client", "metadata").Data())
+		assert.Equal(t, "${STREAM_API_PATCH_ENV_TEST_UNQUOTED}", gConf.S("output", "http_client", "headers", "X-Unquoted").Data())
+	}
+
+	response := do("POST", "/streams/foo", `
+input:
+  inproc: patch_env_test
+pipeline:
+  processors: ${STREAM_API_PATCH_ENV_TEST_PROCESSORS}
+output:
+  http_client:
+    url: http://localhost:1/post
+    verb: PUT
+    max_in_flight: ${STREAM_API_PATCH_ENV_TEST_MAX_IN_FLIGHT}
+    metadata: ${STREAM_API_PATCH_ENV_TEST_METADATA}
+    headers:
+      X-Unquoted: ${STREAM_API_PATCH_ENV_TEST_UNQUOTED}
+`+headers)
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	requireRunning("PUT")
+
+	// Patching an unrelated field keeps the values of the environment
+	// variables in the other fields as they are.
+	response = do("PATCH", "/streams/foo", map[string]any{
+		"output": map[string]any{
+			"http_client": map[string]any{
+				"verb": "POST",
+			},
+		},
+	})
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	requireRunning("POST")
 }

@@ -180,7 +180,9 @@ const bloblREEnvVar = `\${[0-9A-Za-z_.]+(:((\${[^}]+})|[^}])*)?}`
 // access tokens.
 func (f FieldSpec) Secret() FieldSpec {
 	f.IsSecret = true
-	f.Scrubber = fmt.Sprintf(`root = if this != null && this != "" && !this.trim().re_match("""^%v$""") {
+	// The value is not always a string: a config can set a secret to a number
+	// or a boolean, and so can an environment variable once it is resolved.
+	f.Scrubber = fmt.Sprintf(`root = if this != null && this != "" && !this.string().trim().re_match("""^%v$""") {
   "!!!SECRET_SCRUBBED!!!"
 } else if this == null { "" }`, bloblREEnvVar)
 	return f
