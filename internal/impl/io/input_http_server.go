@@ -366,7 +366,10 @@ type httpServerInput struct {
 	log  log.Modular
 	mgr  bundle.NewManagement
 
-	mux      *mux.Router
+	mux *mux.Router
+
+	// Do not write after construction: the server goroutine can read these
+	// after a stop.
 	server   *http.Server
 	listener net.Listener
 
@@ -868,8 +871,12 @@ func (h *httpServerInput) loop() {
 			if err := h.server.Shutdown(context.Background()); err != nil {
 				h.log.Error("Failed to gracefully terminate http_server: %v\n", err)
 			}
-			h.server = nil
-			h.listener = nil
+			// Shutdown closes only the listeners that Serve already uses. If a
+			// stop comes before Serve runs, the listener is still open, so
+			// close it here to release the port.
+			if err := h.listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+				h.log.Error("Failed to close http_server listener: %v\n", err)
+			}
 		} else {
 			// We are using the service-wide HTTP server. In order to prevent
 			// situations where a slow shutdown results in serving an abundance

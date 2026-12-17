@@ -1474,3 +1474,39 @@ http_server:
 	h2.TriggerStopConsuming()
 	require.NoError(t, h2.WaitForClose(tCtx))
 }
+
+// TestHTTPServerStopRightAfterStart stops an http_server input with its own
+// address right after it starts. The server goroutine must not panic, and the
+// port must be free when WaitForClose returns.
+func TestHTTPServerStopRightAfterStart(t *testing.T) {
+	tCtx, done := context.WithTimeout(t.Context(), time.Second*30)
+	defer done()
+
+	freePort := getFreePort(t)
+	mgr, err := manager.New(manager.ResourceConfig{})
+	require.NoError(t, err)
+
+	conf := parseYAMLInputConf(t, `
+http_server:
+  address: "127.0.0.1:%v"
+  path: /post
+`, freePort)
+
+	// Every pass binds the same port, so NewInput fails if the previous stop did
+	// not release the port. The panic depends on scheduling: with two or more
+	// CPUs it came by pass 6 in 130 runs. One CPU needs far more passes.
+	const passes = 20
+	for i := range passes {
+		h, err := mgr.NewInput(conf)
+		require.NoError(t, err, "iteration %d", i)
+
+		h.TriggerStartConsuming()
+		h.TriggerStopConsuming()
+		require.NoError(t, h.WaitForClose(tCtx), "iteration %d", i)
+	}
+
+	// The last input is closed, so the port must be free.
+	l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%v", freePort))
+	require.NoError(t, err)
+	require.NoError(t, l.Close())
+}
