@@ -5,6 +5,10 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Fixed
+
+- The `http_server` input with its own `address` no longer panics when it is stopped right after it starts, and it now releases its port when it stops. Before, the panic stopped the whole process, and a new input on the same address failed with "address already in use". (@Leward)
+
 ## 4.86.0 - 2026-12-07
 
 ### Added
