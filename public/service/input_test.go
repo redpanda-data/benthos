@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/redpanda-data/benthos/v4/internal/component"
+	"github.com/redpanda-data/benthos/v4/internal/component/input"
 	"github.com/redpanda-data/benthos/v4/internal/manager/mock"
 	"github.com/redpanda-data/benthos/v4/internal/message"
 )
@@ -137,6 +138,43 @@ func TestBatchInputAirGapShutdown(t *testing.T) {
 
 	require.NoError(t, agi.Close(ctx))
 	assert.True(t, i.closed)
+}
+
+func TestBatchInputAcknowledgesEmptyReads(t *testing.T) {
+	var reads int
+	var acks []error
+	i := &fnBatchInput{
+		connect: func() error { return nil },
+		read: func() (MessageBatch, AckFunc, error) {
+			reads++
+			switch reads {
+			case 1:
+				return MessageBatch{}, func(_ context.Context, err error) error {
+					acks = append(acks, err)
+					return nil
+				}, nil
+			case 2:
+				return nil, nil, nil
+			default:
+				return nil, nil, ErrEndOfInput
+			}
+		},
+	}
+	mgr := mock.NewManager()
+	r, err := input.NewAsyncReader("test", newAirGapBatchReader(mgr, i), mgr)
+	require.NoError(t, err)
+	r.TriggerStartConsuming()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	defer r.TriggerCloseNow()
+
+	select {
+	case _, open := <-r.TransactionChan():
+		require.False(t, open, "an empty batch should never reach the pipeline")
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	require.Equal(t, []error{nil}, acks)
 }
 
 func TestBatchInputAirGapSad(t *testing.T) {

@@ -172,6 +172,9 @@ func (a *airGapBatchReader) ReadBatch(ctx context.Context) (message.Batch, input
 	for i, p := range batch {
 		mBatch[i] = p.part
 	}
+	if ackFn == nil {
+		return mBatch, nil, nil
+	}
 	return mBatch, func(c context.Context, r error) error {
 		r = toPublicBatchError(r)
 		return ackFn(c, r)
