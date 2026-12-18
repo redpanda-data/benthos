@@ -51,6 +51,7 @@ func New(conf Config, mgr bundle.NewManagement, opts ...func(*Type)) (*Type, err
 		opt(t)
 	}
 	if err := t.init(); err != nil {
+		t.closeLayersAfterFailedInit()
 		return nil, err
 	}
 
@@ -200,6 +201,54 @@ func (t *Type) init() (err error) {
 	}(t.outputLayer)
 
 	return nil
+}
+
+// closeLayersAfterFailedInit closes components init created before it failed.
+// It does not wait for them. stream.New returns the init error without blocking
+// on shutdown.
+//
+// Plugin inputs, buffers and pipeline processors run Close from their consume
+// loops. Those loops are not running when init fails before chaining, so
+// TriggerCloseNow alone never reaches Close. A hard stop also soft-stops
+// (shutdown.Signaller.TriggerHardStop); the loops observe that only after they
+// have been started.
+func (t *Type) closeLayersAfterFailedInit() {
+	if t.inputLayer != nil {
+		// AsyncReader calls reader.Close only from loop, and loop starts here.
+		t.inputLayer.TriggerStartConsuming()
+		t.inputLayer.TriggerCloseNow()
+	}
+	if t.bufferLayer != nil {
+		// buffer.Stream closes the implementation from the output loop that
+		// Consume starts. A closed channel ends the input side; TriggerCloseNow
+		// cancels Read. Consume returns ErrAlreadyStarted if chaining already
+		// started the loops.
+		_ = t.bufferLayer.Consume(closedTranChan())
+		t.bufferLayer.TriggerCloseNow()
+	}
+	if t.pipelineLayer != nil {
+		// Processors close from the loop defer. A closed channel ends that
+		// loop and Close runs with a live context. Hard-stop cancels that
+		// context (Pool then skips Close), so it is only used when Consume
+		// reports the loop is already running.
+		if err := t.pipelineLayer.Consume(closedTranChan()); err != nil {
+			t.pipelineLayer.TriggerCloseNow()
+		}
+	}
+	if t.outputLayer != nil {
+		// Output is built last and is usually nil here. If it exists, give it
+		// a closed upstream (so WithPipeline's pipe loop actually runs) and
+		// then start and hard-stop it. Writer Close runs from that loop.
+		_ = t.outputLayer.Consume(closedTranChan())
+		t.outputLayer.TriggerStartConsuming()
+		t.outputLayer.TriggerCloseNow()
+	}
+}
+
+func closedTranChan() <-chan message.Transaction {
+	ch := make(chan message.Transaction)
+	close(ch)
+	return ch
 }
 
 // TriggerStartConsuming prompts components to establish connections and start
