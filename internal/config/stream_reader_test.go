@@ -118,3 +118,34 @@ pipeline:
 	assert.Equal(t, `root = "second"`, gabs.Wrap(testConfToAny(t, streamConfs["inner_second"])).S("pipeline", "processors", "0", "bloblang").Data())
 	assert.Equal(t, `root = "third"`, gabs.Wrap(testConfToAny(t, streamConfs["inner_third"])).S("pipeline", "processors", "0", "bloblang").Data())
 }
+
+func TestStreamsRawSourceKeepsEnvVarReferences(t *testing.T) {
+	t.Setenv("STREAM_READER_ENV_REF_TEST_MAPPING", `root = "s3cr3t"`)
+
+	dir := t.TempDir()
+
+	streamPath := filepath.Join(dir, "first.yaml")
+	require.NoError(t, os.WriteFile(streamPath, []byte(`
+input:
+  generate:
+    count: 10
+    mapping: ${STREAM_READER_ENV_REF_TEST_MAPPING}
+
+output:
+  drop: {}
+`), 0o644))
+
+	rdr := config.NewReader("", nil, config.OptSetStreamPaths(streamPath))
+
+	streamConfs := map[string]stream.Config{}
+	lints, err := rdr.ReadStreams(streamConfs)
+	require.NoError(t, err)
+	require.Empty(t, lints)
+
+	conf := streamConfs["first"]
+
+	// The stream runs with the value of the environment variable, and its
+	// raw source keeps the reference.
+	assert.Equal(t, `root = "s3cr3t"`, gabs.Wrap(testConfToAny(t, conf)).S("input", "generate", "mapping").Data())
+	assert.Equal(t, "${STREAM_READER_ENV_REF_TEST_MAPPING}", gabs.Wrap(conf.GetRawSource()).S("input", "generate", "mapping").Data())
+}
